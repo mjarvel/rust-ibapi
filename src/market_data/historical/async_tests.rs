@@ -2278,3 +2278,22 @@ async fn snapshot_once_ends_on_a_substituted_series_and_reports_its_one_write() 
     response.cancel().await;
     assert_eq!(request_message_count(&bus), 2, "the request and its cancel");
 }
+
+/// TWS has ended a request it rejects, so releasing the subscription must not cancel it too.
+#[tokio::test]
+async fn snapshot_once_writes_no_cancel_after_a_rejection() {
+    for (code, text) in [(162, "HMDS query returned no data"), (200, "No security definition has been found")] {
+        let bus = Arc::new(MessageBusStub::with_ordered_responses(vec![proto_error_response(
+            TEST_REQ_ID_FIRST,
+            code,
+            text,
+        )]));
+        let client = Client::stubbed(bus.clone(), server_versions::PROTOBUF_REST_MESSAGES_3);
+        let contract = Contract::stock("MSFT").build();
+        let request = client.historical_data(&contract, BarSize::Day).duration(Duration::days(1));
+        let mut response = request.snapshot_once().await.unwrap();
+        assert_tws_error_message(response.next().await.unwrap().unwrap_err(), code, text);
+        response.cancel().await;
+        assert_eq!(request_message_count(&bus), 1, "the request alone after {code}");
+    }
+}

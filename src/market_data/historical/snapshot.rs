@@ -1,7 +1,7 @@
 //! Finite historical envelopes retaining optional wire values and a proven end.
 
 use super::{common, BarTimestamp};
-use crate::messages::{IncomingMessages, ResponseMessage};
+use crate::messages::{IncomingMessages, Notice, ResponseMessage, WHAT_TO_SHOW_SUBSTITUTED_CODE};
 use crate::subscriptions::{DecoderContext, StreamDecoder};
 use crate::{proto, Error};
 use serde::{Deserialize, Serialize};
@@ -93,6 +93,12 @@ impl StreamDecoder<HistoricalSnapshotUpdate> for HistoricalSnapshotUpdate {
 
     fn is_snapshot_end(&self, _context: &DecoderContext) -> bool {
         matches!(self, Self::End { .. })
+    }
+
+    /// An error ends the request at TWS, which answers a cancel after it with 366. After 10299
+    /// it goes on with another series; we end the stream there, so that one needs the cancel.
+    fn rejection_ends_request(notice: &Notice, _context: &DecoderContext) -> bool {
+        notice.code != WHAT_TO_SHOW_SUBSTITUTED_CODE
     }
 
     fn cancel_message(_server_version: i32, request_id: Option<i32>, _context: Option<&DecoderContext>) -> Result<Option<Vec<u8>>, Error> {
