@@ -57,6 +57,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("received {} bars", received.len());
                 bars = Some(received);
             }
+            // Only `subscribe_with_updates` yields updates.
+            Ok(Some(Ok(SubscriptionItem::Data(HistoricalDataFrame::Update(_))))) => {}
             Ok(Some(Ok(SubscriptionItem::Data(HistoricalDataFrame::End {
                 start: served_start,
                 end: served_end,
@@ -78,11 +80,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 break;
             }
             Ok(Some(Ok(SubscriptionItem::Notice(notice)))) => println!("notice: {notice}"),
+            Ok(Some(Ok(SubscriptionItem::Gap(gap)))) => return Err(format!("bars incomplete: {gap}").into()),
             Ok(Some(Err(e))) => return Err(e.into()),
             Ok(None) => return Err("stream closed before the window".into()),
             Err(_elapsed) => {
                 println!("no result after {}s; cancelling", args.timeout);
-                let outcome = subscription.cancel_and_drain(Instant::now() + Duration::from_secs(5)).await?;
+                let outcome = subscription.cancel_and_drain(Duration::from_secs(5)).await?;
                 println!("cancel outcome: {outcome:?}");
                 break;
             }

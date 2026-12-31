@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use ibapi::contracts::Contract;
+use ibapi::news::AllMessages;
 use ibapi_integration_sync::connect;
 use ibapi_test::ClientId;
 
@@ -19,7 +20,7 @@ fn news_bulletins() {
     let client_id = ClientId::get();
     let client = connect(&client_id);
 
-    let subscription = client.news_bulletins(true).expect("news_bulletins failed");
+    let subscription = client.news_bulletins(AllMessages::Yes).expect("news_bulletins failed");
 
     // Bulletins may not arrive immediately - just verify subscription was created
     let _item = subscription.next_timeout(Duration::from_secs(3));
@@ -32,13 +33,17 @@ fn historical_news() {
 
     // Get AAPL contract_id
     let contract = Contract::stock("AAPL").build();
-    let details = client.contract_details(&contract).expect("contract_details failed");
+    let details = client.contract_details(&contract).fetch().expect("contract_details failed");
     let con_id = details[0].contract.contract_id;
 
-    let end = time::OffsetDateTime::now_utc();
-    let start = end - time::Duration::days(7);
+    let since = time::OffsetDateTime::now_utc() - time::Duration::days(7);
 
-    let subscription = client.historical_news(con_id, &["BRFG"], start, end, 5).expect("historical_news failed");
+    let subscription = client
+        .historical_news(con_id, &["BRFG"])
+        .since(since)
+        .limit(5)
+        .subscribe()
+        .expect("historical_news failed");
 
     // Paper accounts may not have news subscriptions - just verify API works
     let _item = subscription.next_timeout(Duration::from_secs(5));

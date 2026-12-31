@@ -1,19 +1,20 @@
 //! Synchronous connection implementation
 
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use log::{debug, info};
 
 use super::common::{
-    parse_handshake_ack, parse_raw_message, require_protobuf_support, AccountInfo, ConnectionConfig, ConnectionHandler, ConnectionProtocol,
-    StartupCallback, StartupHandshakeContext, MAX_ACCOUNT_INFO_ATTEMPTS,
+    parse_handshake_ack, parse_raw_message, require_protobuf_support, startup_stall_error, AccountInfo, ConnectRetry, ConnectionConfig,
+    ConnectionHandler, ConnectionProtocol, Endpoint, StartupCallback, StartupHandshakeContext, MAX_ACCOUNT_INFO_ATTEMPTS,
 };
 use super::ConnectionMetadata;
 use crate::errors::Error;
 use crate::messages::{encode_raw_length, ResponseMessage};
-use crate::transport::common::{FibonacciBackoff, MAX_RECONNECT_ATTEMPTS};
+use crate::transport::common::{lock, FibonacciBackoff, MAX_RECONNECT_ATTEMPTS, RECONNECT_BACKOFF_MAX_SECS};
 use crate::transport::recorder::MessageRecorder;
-use crate::transport::sync::{NoticeBroadcaster, ShutdownSignal, Stream, TcpSocket, STARTUP_TIMEOUT_LIMIT};
+use crate::transport::sync::{Connector, NoticeBroadcaster, ShutdownSignal, Socket, Stream, STARTUP_TIMEOUT_LIMIT};
 
 type Response = Result<ResponseMessage, Error>;
 
@@ -54,19 +55,68 @@ impl<S: Stream> std::fmt::Debug for Connection<S> {
     }
 }
 
-impl Connection<TcpSocket> {
-    /// Open the socket and run the TWS handshake. Settings come from the
+impl Connection<Socket> {
+    /// Open the stream and run the TWS handshake. Settings come from the
     /// builder's validated `ConnectionConfig`.
     ///
     /// `notice_broadcaster` is shared with any pre-bound `NoticeStream`; the
     /// builder allocates it (and the matching receiver) before calling here.
     /// Persists across reconnects.
     pub(crate) fn connect(config: ConnectionConfig, notice_broadcaster: Arc<NoticeBroadcaster>) -> Result<Self, Error> {
-        let socket = TcpSocket::connect(&config.address, config.tcp_no_delay)?;
+        let connector = match config.endpoint {
+            Endpoint::Tcp { address, tcp_no_delay } => Connector::tcp(address, tcp_no_delay),
+            Endpoint::BlockingStream(connector) => connector,
+            // The blocking builder only sets a blocking connector.
+            #[cfg(feature = "async")]
+            Endpoint::Stream(_) => return Err(Error::InvalidArgument("internal: an async connector reached the blocking client".into())),
+        };
+        let socket = Socket::connect(connector)?;
         let mut connection = Self::with_socket(socket, config.client_id, config.startup_callback, notice_broadcaster);
         connection.max_reconnect_attempts = config.max_reconnect_attempts;
         connection.establish_connection()?;
         Ok(connection)
+    }
+
+    /// [`connect`](Self::connect), tried again while TWS turns it away as it
+    /// does while starting up, with attempts starting for up to `retry_for`;
+    /// see [`ConnectRetry`]. Each attempt runs to its own limits.
+    pub(crate) fn connect_retrying(
+        config: ConnectionConfig,
+        notice_broadcaster: Arc<NoticeBroadcaster>,
+        retry_for: Option<Duration>,
+    ) -> Result<Self, Error> {
+        let Some(budget) = retry_for else {
+            return Self::connect(config, notice_broadcaster);
+        };
+        let started = Instant::now();
+        retry_connect(
+            budget,
+            || Self::connect(config.clone(), notice_broadcaster.clone()),
+            std::thread::sleep,
+            || started.elapsed(),
+        )
+    }
+}
+
+/// The first connect's retry loop, with the sleep and the clock passed in:
+/// connect, and after an error [`ConnectRetry`] allows, sleep and connect
+/// again.
+fn retry_connect<C>(
+    budget: Duration,
+    mut connect: impl FnMut() -> Result<C, Error>,
+    mut sleep: impl FnMut(Duration),
+    elapsed: impl Fn() -> Duration,
+) -> Result<C, Error> {
+    let mut retry = ConnectRetry::new(budget);
+    loop {
+        let error = match connect() {
+            Ok(connection) => return Ok(connection),
+            Err(e) => e,
+        };
+        let message = error.to_string();
+        let delay = retry.delay(error, elapsed())?;
+        info!("connect failed: {message}; retrying in {delay:?}");
+        sleep(delay);
     }
 }
 
@@ -117,6 +167,14 @@ impl<S: Stream> Connection<S> {
         metadata.clone()
     }
 
+    /// This connection's order-id floor: the `nextValidId` its handshake read.
+    /// No earlier connection with this client id used an id at or above it
+    /// (live 2026-11-30, Gateway 226); an exercise's id can repeat after a
+    /// disconnect (live 2026-11-13, TWS 223).
+    pub(crate) fn order_id_floor(&self) -> i32 {
+        lock(&self.connection_metadata).next_order_id
+    }
+
     /// Get the server version
     pub(crate) fn server_version(&self) -> i32 {
         let connection_metadata = self.connection_metadata.lock().unwrap();
@@ -137,7 +195,7 @@ impl<S: Stream> Connection<S> {
     /// wait ends immediately on the request; a connect already in flight is
     /// not interrupted, so the check runs again as soon as it returns.
     pub fn reconnect(&self) -> Result<(), Error> {
-        let mut backoff = FibonacciBackoff::new(30);
+        let mut backoff = FibonacciBackoff::new(RECONNECT_BACKOFF_MAX_SECS);
         let mut last_error = None;
 
         let mut attempt: u32 = 0;
@@ -194,6 +252,8 @@ impl<S: Stream> Connection<S> {
 
     /// Establish connection to TWS
     pub(crate) fn establish_connection(&self) -> Result<(), Error> {
+        // The socket is open: the session begins before the handshake's notices.
+        self.notice_broadcaster.link.transport_up();
         self.handshake()?;
         require_protobuf_support(self.server_version())?;
         self.start_api()?;
@@ -240,7 +300,7 @@ impl<S: Stream> Connection<S> {
 
     /// Read one startup frame body, waiting out read timeouts: a loaded
     /// gateway can take longer than one socket timeout to answer. Gives up
-    /// after [`STARTUP_TIMEOUT_LIMIT`] consecutive timeouts.
+    /// after [`STARTUP_TIMEOUT_LIMIT`] consecutive timeouts ([`STARTUP_STALL`](super::common::STARTUP_STALL)).
     fn read_startup_frame(&self) -> Result<Vec<u8>, Error> {
         let mut timeouts = 0;
         loop {
@@ -248,10 +308,7 @@ impl<S: Stream> Connection<S> {
                 Err(e) if e.is_read_timeout() => {
                     timeouts += 1;
                     if timeouts >= STARTUP_TIMEOUT_LIMIT {
-                        return Err(Error::Io(std::io::Error::new(
-                            std::io::ErrorKind::TimedOut,
-                            format!("no startup reply from TWS after {timeouts} read timeouts"),
-                        )));
+                        return Err(startup_stall_error());
                     }
                 }
                 result => return result,
@@ -275,7 +332,7 @@ impl<S: Stream> Connection<S> {
 
         let ack = parse_handshake_ack(&self.connection_handler, self.read_startup_frame())?;
 
-        let mut connection_metadata = self.connection_metadata.lock()?;
+        let mut connection_metadata = lock(&self.connection_metadata);
         connection_metadata.server_version = ack.server_version;
         connection_metadata.connection_time = ack.connection_time;
         connection_metadata.time_zone = ack.time_zone;
@@ -305,7 +362,7 @@ impl<S: Stream> Connection<S> {
             }
         }
 
-        self.connection_metadata.lock()?.apply_account_info(account_info);
+        lock(&self.connection_metadata).apply_account_info(account_info);
 
         Ok(())
     }

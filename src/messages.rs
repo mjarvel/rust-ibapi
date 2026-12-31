@@ -17,8 +17,9 @@ pub(crate) mod shared_channel_configuration;
 mod tests;
 mod to_field;
 
+pub(crate) use notice::deserialize_non_empty;
 pub use notice::*;
-pub(crate) use to_field::{encode_option_field, ToField};
+pub(crate) use to_field::ToField;
 
 /// Offset added to outbound protobuf message IDs. Inbound IDs > this value are protobuf.
 pub(crate) const PROTOBUF_MSG_ID: i32 = 200;
@@ -28,7 +29,12 @@ pub(crate) const PROTOBUF_MSG_ID: i32 = 200;
 pub(crate) const MESSAGE_ID_LEN: usize = 4;
 
 /// Messages emitted by TWS/Gateway over the market data socket.
+///
+/// `#[non_exhaustive]`: an id the client does not know already decodes as
+/// [`NotValid`](Self::NotValid), but supporting a new TWS message adds a
+/// variant, so the set grows across releases.
 #[derive(Debug, Default, PartialEq, Eq, Hash, Copy, Clone)]
+#[non_exhaustive]
 pub enum IncomingMessages {
     /// Gateway initiated shutdown.
     Shutdown = -2,
@@ -81,7 +87,8 @@ pub enum IncomingMessages {
     TickGeneric = 45,
     /// String-valued tick (exchange names, etc.).
     TickString = 46,
-    /// Exchange for Physical tick update.
+    /// Exchange for Physical tick update. TWS has no protobuf schema for it,
+    /// so no decoder claims this id; a frame is dropped with an info-level log.
     TickEFP = 47, //TICK EFP 47
     /// Current world clock time.
     CurrentTime = 49,
@@ -99,7 +106,8 @@ pub enum IncomingMessages {
     AccountDownloadEnd = 54,
     /// End marker for execution data.
     ExecutionDataEnd = 55,
-    /// Delta-neutral validation response.
+    /// Delta-neutral validation response. TWS has no protobuf schema for it,
+    /// so no decoder claims this id; a frame is dropped with an info-level log.
     DeltaNeutralValidation = 56,
     /// End of tick snapshot.
     TickSnapshotEnd = 57,
@@ -312,7 +320,7 @@ impl FromStr for IncomingMessages {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.parse::<i32>() {
             Ok(n) => Ok(IncomingMessages::from(n)),
-            Err(_) => Err(Error::parse_field(s, "invalid incoming message type")),
+            Err(_) => Err(Error::invalid_value(s, "invalid incoming message type")),
         }
     }
 }
@@ -385,6 +393,8 @@ pub(crate) fn text_request_id_field(kind: IncomingMessages) -> Option<usize> {
         | IncomingMessages::PnL
         | IncomingMessages::PnLSingle
         | IncomingMessages::ReplaceFAEnd
+        | IncomingMessages::RerouteMktDataReq
+        | IncomingMessages::RerouteMktDepthReq
         | IncomingMessages::SecurityDefinitionOptionParameter
         | IncomingMessages::SecurityDefinitionOptionParameterEnd
         | IncomingMessages::SmartComponents
@@ -405,7 +415,7 @@ pub(crate) fn text_request_id_field(kind: IncomingMessages) -> Option<usize> {
 /// Outgoing message opcodes understood by TWS/Gateway.
 #[allow(dead_code)]
 #[derive(Debug, Copy, Clone, Eq, Hash, PartialEq)]
-pub enum OutgoingMessages {
+pub(crate) enum OutgoingMessages {
     /// Request streaming market data.
     RequestMarketData = 1,
     /// Cancel streaming market data.
@@ -680,7 +690,7 @@ impl TryFrom<i32> for OutgoingMessages {
             107 => Ok(OutgoingMessages::CancelHistoricalTicks),
             108 => Ok(OutgoingMessages::ReqConfig),
             109 => Ok(OutgoingMessages::UpdateConfig),
-            n => Err(Error::parse_field(n.to_string(), "unknown outgoing message type")),
+            n => Err(Error::invalid_value(n.to_string(), "unknown outgoing message type")),
         }
     }
 }
@@ -689,7 +699,7 @@ impl FromStr for OutgoingMessages {
     type Err = Error;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let id = s.parse::<i32>().map_err(|_| Error::parse_field(s, "invalid outgoing message type"))?;
+        let id = s.parse::<i32>().map_err(|_| Error::invalid_value(s, "invalid outgoing message type"))?;
         OutgoingMessages::try_from(id)
     }
 }
@@ -980,7 +990,7 @@ pub(crate) struct ResponseMessage {
     kind: IncomingMessages,
     /// The numeric id `kind` was resolved from, retained because that mapping
     /// is lossy: every unrecognized id collapses to
-    /// [`IncomingMessages::NotValid`]. See [`UNKNOWN_MESSAGE_TYPE_CODE`] for
+    /// [`IncomingMessages::NotValid`]. See [`DroppedFrame::UnknownType`](crate::notices::DroppedFrame::UnknownType) for
     /// what the id buys a reader that the kind alone cannot. `None` when the
     /// message carried no id at all (a text payload with a missing or
     /// unparsable `fields[0]`, or `Default`); no `i32` can stand in for that,
@@ -1187,7 +1197,7 @@ impl ResponseMessage {
         let field = &self.fields[i];
         match field.parse() {
             Ok(val) => Ok(val),
-            Err(err) => Err(Error::Parse(i, field.into(), err.to_string())),
+            Err(err) => Err(Error::invalid_text_field(i, field.as_str(), err)),
         }
     }
 
@@ -1202,7 +1212,7 @@ impl ResponseMessage {
 
         match field.parse() {
             Ok(val) => Ok(val),
-            Err(err) => Err(Error::Parse(self.i, field.into(), err.to_string())),
+            Err(err) => Err(Error::invalid_text_field(self.i, field.as_str(), err)),
         }
     }
 
@@ -1235,7 +1245,7 @@ impl ResponseMessage {
 
         match field.parse() {
             Ok(val) => Ok(val),
-            Err(err) => Err(Error::Parse(self.i, field.into(), err.to_string())),
+            Err(err) => Err(Error::invalid_text_field(self.i, field.as_str(), err)),
         }
     }
 

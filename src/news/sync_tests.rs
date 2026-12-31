@@ -4,7 +4,7 @@ use crate::common::test_utils::helpers::{
 };
 use crate::contracts::Contract;
 use crate::messages::{IncomingMessages, OutgoingMessages};
-use crate::news::{ArticleType, BulletinType};
+use crate::news::{AllMessages, ArticleType, BulletinType};
 use crate::server_versions;
 use crate::stubs::MessageBusStub;
 use crate::testdata::builders::market_data::market_data_request;
@@ -56,7 +56,7 @@ fn news_bulletins() {
 
     let client = Client::stubbed(message_bus.clone(), server_versions::PROTOBUF_NEWS_DATA);
 
-    let subscription = client.news_bulletins(true).expect("request news bulletins failed");
+    let subscription = client.news_bulletins(AllMessages::Yes).expect("request news bulletins failed");
 
     assert_request(&message_bus, 0, &news_bulletins_request().all_messages(true));
 
@@ -89,11 +89,10 @@ fn historical_news_works() {
 
     let client = Client::stubbed(message_bus.clone(), server_versions::PROTOBUF_NEWS_DATA);
 
-    let start_time = datetime!(2023-01-01 0:00 UTC);
-    let end_time = datetime!(2023-01-02 0:00 UTC);
-
     let subscription = client
-        .historical_news(TEST_CONTRACT_ID, &["BZ", "DJ"], start_time, end_time, 300)
+        .historical_news(TEST_CONTRACT_ID, &["BZ", "DJ"])
+        .before(datetime!(2023-01-02 0:00 UTC))
+        .subscribe()
         .expect("request historical news failed");
 
     assert_request(
@@ -102,8 +101,7 @@ fn historical_news_works() {
         &historical_news_request()
             .request_id(TEST_REQ_ID_FIRST)
             .provider_codes(&["BZ", "DJ"])
-            .start_time(start_time)
-            .end_time(end_time)
+            .start_date_time("2023-01-02 00:00:00.0")
             .total_results(300),
     );
 
@@ -111,8 +109,134 @@ fn historical_news_works() {
     assert_eq!(article.provider_code, "DJ-N");
     assert_eq!(article.article_id, "DJ-N$19985fef");
     assert_eq!(article.headline, headline);
-    assert_eq!(article.extra_data, "");
+    assert_eq!(article.extra_data, None);
     assert_eq!(article.time.unwrap().unix_timestamp(), 1734983100);
+}
+
+#[test]
+fn historical_news_page_works() {
+    let message_bus = Arc::new(MessageBusStub::with_ordered_responses(vec![
+        proto_response(
+            IncomingMessages::HistoricalNews,
+            historical_news()
+                .request_id(TEST_REQ_ID_FIRST)
+                .time("2024-12-23 19:45:00.0")
+                .provider_code("DJ-N")
+                .article_id("DJ-N$19985fef")
+                .headline("First")
+                .encode_proto(),
+        ),
+        proto_response(
+            IncomingMessages::HistoricalNews,
+            historical_news()
+                .request_id(TEST_REQ_ID_FIRST)
+                .time("2024-12-23 18:45:00.0")
+                .provider_code("DJ-N")
+                .article_id("DJ-N$19985fee")
+                .headline("Second")
+                .encode_proto(),
+        ),
+        proto_response(
+            IncomingMessages::HistoricalNewsEnd,
+            historical_news_end().request_id(TEST_REQ_ID_FIRST).has_more(true).encode_proto(),
+        ),
+    ]));
+
+    let client = Client::stubbed(message_bus.clone(), server_versions::PROTOBUF_NEWS_DATA);
+
+    let page = client
+        .historical_news(TEST_CONTRACT_ID, &["BZ", "DJ"])
+        .since(datetime!(2023-01-01 0:00 UTC))
+        .limit(2)
+        .page()
+        .expect("request historical news page failed");
+
+    assert_request(
+        &message_bus,
+        0,
+        &historical_news_request()
+            .request_id(TEST_REQ_ID_FIRST)
+            .provider_codes(&["BZ", "DJ"])
+            .end_date_time("2023-01-01 00:00:00.0")
+            .total_results(2),
+    );
+
+    assert_eq!(page.headlines.len(), 2);
+    assert_eq!(page.headlines[0].article_id, "DJ-N$19985fef");
+    assert_eq!(page.headlines[0].headline, "First");
+    assert_eq!(page.headlines[1].article_id, "DJ-N$19985fee");
+    assert_eq!(page.headlines[1].headline, "Second");
+    assert!(page.has_more);
+}
+
+/// The deadline bounds the wait for the end frame: the queued article is read, the
+/// next read times out, and a queued article is not a page.
+#[test]
+fn historical_news_page_times_out_at_the_deadline() {
+    let message_bus = Arc::new(
+        MessageBusStub::with_ordered_responses(vec![proto_response(
+            IncomingMessages::HistoricalNews,
+            historical_news()
+                .request_id(TEST_REQ_ID_FIRST)
+                .time("2024-12-23 19:45:00.0")
+                .provider_code("DJ-N")
+                .article_id("DJ-N$19985fef")
+                .headline("First")
+                .encode_proto(),
+        )])
+        .keeping_channels_open(),
+    );
+    let client = Client::stubbed(message_bus, server_versions::PROTOBUF_NEWS_DATA).with_one_shot_timeout(std::time::Duration::from_millis(50));
+
+    let error = client.historical_news(TEST_CONTRACT_ID, &["BZ", "DJ"]).limit(2).page().unwrap_err();
+
+    assert!(matches!(error, crate::Error::Timeout), "got {error:?}");
+}
+
+/// Only the end frame proves the page is complete: a close after an article is
+/// an error, not a short page, and is not retried.
+#[test]
+fn historical_news_page_requires_end() {
+    let message_bus = Arc::new(MessageBusStub::with_ordered_responses(vec![proto_response(
+        IncomingMessages::HistoricalNews,
+        historical_news().request_id(TEST_REQ_ID_FIRST).article_id("DJ-N$19985fef").encode_proto(),
+    )]));
+    let client = Client::stubbed(message_bus.clone(), server_versions::PROTOBUF_NEWS_DATA);
+
+    let result = client.historical_news(TEST_CONTRACT_ID, &["BZ"]).limit(2).page();
+
+    assert!(matches!(result, Err(crate::Error::UnexpectedEndOfStream)), "{result:?}");
+    assert_eq!(request_message_count(&message_bus), 1, "a closed stream must not be retried");
+}
+
+/// A connection reset resends the request and reads the page from the resend.
+#[test]
+fn historical_news_page_retries_a_connection_reset() {
+    let message_bus = Arc::new(
+        MessageBusStub::with_ordered_responses(vec![
+            proto_response(
+                IncomingMessages::HistoricalNews,
+                historical_news().request_id(TEST_REQ_ID_FIRST).article_id("DJ-N$19985fef").encode_proto(),
+            ),
+            proto_response(
+                IncomingMessages::HistoricalNewsEnd,
+                historical_news_end().request_id(TEST_REQ_ID_FIRST).encode_proto(),
+            ),
+        ])
+        .with_connection_resets(1),
+    );
+    let client = Client::stubbed(message_bus.clone(), server_versions::PROTOBUF_NEWS_DATA);
+
+    let page = client
+        .historical_news(TEST_CONTRACT_ID, &["BZ"])
+        .limit(2)
+        .page()
+        .expect("the reset must be retried, not surfaced");
+
+    assert_eq!(page.headlines.len(), 1);
+    assert_eq!(page.headlines[0].article_id, "DJ-N$19985fef");
+    assert!(!page.has_more, "an end frame without the field reads as false");
+    assert_eq!(request_message_count(&message_bus), 2, "the retry must re-send the request");
 }
 
 #[test]
@@ -175,7 +299,7 @@ fn contract_news() {
     assert_eq!(article.provider_code, "BZ");
     assert_eq!(article.article_id, "BZ$123");
     assert_eq!(article.headline, "Breaking news headline");
-    assert_eq!(article.extra_data, "TSLA:123");
+    assert_eq!(article.extra_data.as_deref(), Some("TSLA:123"));
     assert_eq!(article.time.unwrap().unix_timestamp(), 1_672_531_200);
 }
 
@@ -211,7 +335,7 @@ fn broad_tape_news() {
     assert_eq!(article.provider_code, "BZ");
     assert_eq!(article.article_id, "BZ$123");
     assert_eq!(article.headline, "Breaking news headline");
-    assert_eq!(article.extra_data, "TSLA:123");
+    assert_eq!(article.extra_data.as_deref(), Some("TSLA:123"));
     assert_eq!(article.time.unwrap().unix_timestamp(), 1_672_531_200);
 }
 

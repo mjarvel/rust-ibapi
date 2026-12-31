@@ -5,7 +5,7 @@ use std::ops::Deref;
 
 /// Account identifier
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct AccountId(pub String);
 
 impl Deref for AccountId {
@@ -34,9 +34,27 @@ impl From<&str> for AccountId {
     }
 }
 
+impl From<&String> for AccountId {
+    fn from(s: &String) -> Self {
+        Self(s.clone())
+    }
+}
+
+impl From<&AccountId> for AccountId {
+    fn from(id: &AccountId) -> Self {
+        id.clone()
+    }
+}
+
+impl From<AccountId> for String {
+    fn from(id: AccountId) -> Self {
+        id.0
+    }
+}
+
 /// Model code identifier
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct ModelCode(pub String);
 
 impl Deref for ModelCode {
@@ -65,36 +83,36 @@ impl From<&str> for ModelCode {
     }
 }
 
-/// Contract identifier
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct ContractId(pub i32);
-
-impl ContractId {
-    /// Get the inner value
-    pub fn value(&self) -> i32 {
-        self.0
+impl From<&String> for ModelCode {
+    fn from(s: &String) -> Self {
+        Self(s.clone())
     }
 }
 
-impl fmt::Display for ContractId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.0)
+impl From<&ModelCode> for ModelCode {
+    fn from(code: &ModelCode) -> Self {
+        code.clone()
     }
 }
 
-impl From<i32> for ContractId {
-    fn from(id: i32) -> Self {
-        Self(id)
+impl From<ModelCode> for String {
+    fn from(code: ModelCode) -> Self {
+        code.0
     }
 }
-
-// pub struct ModelCode(pub String);
 
 /// Account group for filtering
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct AccountGroup(pub String);
+
+impl Deref for AccountGroup {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
 
 impl AccountGroup {
     /// Convert to string representation for API calls
@@ -118,6 +136,24 @@ impl From<&str> for AccountGroup {
 impl From<String> for AccountGroup {
     fn from(s: String) -> Self {
         Self(s)
+    }
+}
+
+impl From<&String> for AccountGroup {
+    fn from(s: &String) -> Self {
+        Self(s.clone())
+    }
+}
+
+impl From<&AccountGroup> for AccountGroup {
+    fn from(group: &AccountGroup) -> Self {
+        group.clone()
+    }
+}
+
+impl From<AccountGroup> for String {
+    fn from(group: AccountGroup) -> Self {
+        group.0
     }
 }
 

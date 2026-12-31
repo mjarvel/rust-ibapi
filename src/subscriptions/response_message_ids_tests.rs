@@ -17,17 +17,20 @@
 //! The probe is a minimal *text*-framed message carrying only the discriminant.
 //! That is what makes the two cases mechanically distinguishable without a
 //! per-type fixture: no arm falls through to `Error::unexpected_response`,
-//! while every real arm either returns `Ok`/`EndOfStream` without touching the
+//! while every real arm either returns `Ok` without touching the
 //! payload or reaches `require_proto()` and returns `Error::UnexpectedWireFormat`
 //! (#731). So `UnexpectedResponse` means "no arm", and anything else means
 //! "arm exists" — which only holds while every `decode` has a backstop. One that
 //! dives straight into `require_proto()` reads as handling everything.
+//!
+//! `END_MESSAGES` are the exception: the driver ends the stream on one before
+//! `decode`, so an end marker must be declared and must *not* have an arm.
 
 use std::collections::BTreeSet;
 
 use super::{DecoderContext, StreamDecoder};
 use crate::errors::Error;
-use crate::market_data::historical::TickDecoder;
+use crate::market_data::historical::{tick_kind, TickDecoder, TickFrame};
 use crate::messages::{IncomingMessages, ResponseMessage};
 
 /// Discriminants to probe. Assigned ids run `-2..=111`; the range is a
@@ -61,14 +64,20 @@ fn probe(kind: IncomingMessages) -> ResponseMessage {
 /// circular. The exemption is gone; this keeps the declarations gone with it.
 const DISPATCHER_INTERCEPTED: &[IncomingMessages] = &[IncomingMessages::Error, IncomingMessages::Shutdown];
 
-/// One decoder's declared list against its `decode` arms.
+/// One decoder's declared list against its `decode` arms. For a
+/// `StreamDecoder`, a frame `decode_batch` takes counts as an arm.
 ///
 /// `decode` arrives as a closure because the two traits spell it differently —
 /// `StreamDecoder` also takes a `DecoderContext`, and `TickDecoder` returns a
 /// batch. Erasing that difference here keeps the failure taxonomy below in one
 /// copy; the alternative was a second `check` that drifts from this one, which
 /// is the shape of defect this whole file exists to catch.
-fn check_decoder(decoder: &str, declared_ids: &[IncomingMessages], decode: impl Fn(&ResponseMessage) -> Result<(), Error>) -> Vec<String> {
+fn check_decoder(
+    decoder: &str,
+    declared_ids: &[IncomingMessages],
+    end_ids: &[IncomingMessages],
+    decode: impl Fn(&ResponseMessage) -> Result<(), Error>,
+) -> Vec<String> {
     let mut failures = Vec::new();
 
     for kind in all_message_types() {
@@ -83,6 +92,22 @@ fn check_decoder(decoder: &str, declared_ids: &[IncomingMessages], decode: impl 
         }
 
         let handled = !matches!(decode(&probe(kind)), Err(Error::UnexpectedResponse(_)));
+
+        if end_ids.contains(&kind) {
+            if !declared {
+                failures.push(format!(
+                    "{decoder} lists {kind:?} in END_MESSAGES but not in RESPONSE_MESSAGE_IDS — \
+                     the driver skips it as undeclared, so the stream never ends"
+                ));
+            }
+            if handled {
+                failures.push(format!(
+                    "{decoder} has a `decode` arm for end marker {kind:?} — \
+                     the driver ends the stream before `decode`, so the arm is unreachable"
+                ));
+            }
+            continue;
+        }
 
         match (declared, handled) {
             (true, false) => failures.push(format!(
@@ -119,35 +144,31 @@ struct Roster {
 fn check_stream<D: StreamDecoder<D>>(roster: &mut Roster) {
     let context = DecoderContext::default();
     roster.stream += 1;
-    roster
-        .failures
-        .extend(check_decoder(std::any::type_name::<D>(), D::RESPONSE_MESSAGE_IDS, |message| {
-            <D as StreamDecoder<D>>::decode(&context, message).map(|_| ())
-        }));
-    // Compared as sets of discriminants: declaration order doesn't matter.
-    let ends: BTreeSet<i32> = D::RESPONSE_MESSAGE_IDS
-        .iter()
-        .filter(|kind| matches!(<D as StreamDecoder<D>>::decode(&context, &probe(**kind)), Err(Error::EndOfStream)))
-        .map(|kind| *kind as i32)
-        .collect();
-    let declared: BTreeSet<i32> = D::END_MESSAGES.iter().map(|kind| *kind as i32).collect();
-    if ends != declared {
-        roster.failures.push(format!(
-            "{} declares END_MESSAGES {:?}, but `decode` ends the stream on message ids {ends:?}",
-            std::any::type_name::<D>(),
-            D::END_MESSAGES
-        ));
-    }
+    roster.failures.extend(check_decoder(
+        std::any::type_name::<D>(),
+        D::RESPONSE_MESSAGE_IDS,
+        D::END_MESSAGES,
+        |message| match <D as StreamDecoder<D>>::decode_batch(&context, message) {
+            Some(batch) => batch.map(|_| ()),
+            None => <D as StreamDecoder<D>>::decode(&context, message).map(|_| ()),
+        },
+    ));
 }
 
-/// The tick driver (`market_data/historical/common/tick.rs::classify`) filters on
-/// the same const through the same `is_undeclared` helper, so it is subject to
-/// the same contract.
+/// A tick type decodes the one historical tick kind its `WHAT_TO_SHOW` names,
+/// out of the kinds `TickFrame`'s `StreamDecoder` impl declares to the
+/// subscription drivers, and is subject to the same contract.
 fn check_tick<T: TickDecoder<T>>(roster: &mut Roster) {
     roster.tick += 1;
+    let declared: Vec<IncomingMessages> = <TickFrame<T> as StreamDecoder<TickFrame<T>>>::RESPONSE_MESSAGE_IDS
+        .iter()
+        .copied()
+        .filter(|message_type| tick_kind(*message_type) == Some(T::WHAT_TO_SHOW))
+        .collect();
+    assert_eq!(declared.len(), 1, "{} reads exactly one kind", std::any::type_name::<T>());
     roster
         .failures
-        .extend(check_decoder(std::any::type_name::<T>(), T::RESPONSE_MESSAGE_IDS, |message| {
+        .extend(check_decoder(std::any::type_name::<T>(), &declared, &[], |message| {
             <T as TickDecoder<T>>::decode(message).map(|_| ())
         }));
 }
@@ -156,12 +177,13 @@ fn check_tick<T: TickDecoder<T>>(roster: &mut Roster) {
 /// kept honest by [`decoder_roster_is_complete`].
 fn check_all() -> Roster {
     use crate::accounts::{AccountSummaryResult, AccountUpdate, AccountUpdateMulti, PnL, PnLSingle, PositionUpdate, PositionUpdateMulti};
-    use crate::contracts::{ContractDetails, OptionChain};
+    use crate::contracts::{ContractDetails, ContractDetailsWithLastTrade, OptionChain};
     use crate::display_groups::DisplayGroupUpdate;
-    use crate::market_data::historical::{HistoricalBarUpdate, HistoricalDataFrame, HistoricalSnapshotUpdate, TickBidAsk, TickLast, TickMidpoint};
-    use crate::market_data::realtime::{Bar, BidAsk, MarketDepths, MidPoint, TickTypes, Trade};
-    use crate::news::{NewsArticle, NewsBulletin};
-    use crate::orders::{CancelOrder, Executions, ExerciseOptions, OrderStatus, OrderUpdate, Orders, PlaceOrder};
+    use crate::market_data::historical::{HistoricalDataFrame, HistoricalSnapshotUpdate};
+    use crate::market_data::realtime::{Bar, MarketDepths, TickTypes};
+    use crate::market_data::{TickBidAsk, TickLast, TickMidpoint};
+    use crate::news::{HistoricalNewsFrame, NewsBulletin, NewsHeadline};
+    use crate::orders::{CancelOrder, CompletedOrder, Executions, OrderStatus, OrderUpdate, Orders, PlaceOrder};
     use crate::scanner::ScannerData;
     use crate::wsh::WshEventData;
 
@@ -175,25 +197,26 @@ fn check_all() -> Roster {
     check_stream::<PositionUpdate>(&mut roster);
     check_stream::<PositionUpdateMulti>(&mut roster);
     check_stream::<ContractDetails>(&mut roster);
+    check_stream::<ContractDetailsWithLastTrade>(&mut roster);
     check_stream::<OptionChain>(&mut roster);
     check_stream::<DisplayGroupUpdate>(&mut roster);
-    check_stream::<HistoricalBarUpdate>(&mut roster);
-    check_stream::<HistoricalSnapshotUpdate>(&mut roster);
     check_stream::<HistoricalDataFrame>(&mut roster);
+    check_stream::<HistoricalSnapshotUpdate>(&mut roster);
     check_stream::<Bar>(&mut roster);
-    check_stream::<BidAsk>(&mut roster);
+    check_stream::<TickBidAsk>(&mut roster);
     check_stream::<MarketDepths>(&mut roster);
-    check_stream::<MidPoint>(&mut roster);
+    check_stream::<TickMidpoint>(&mut roster);
     check_stream::<TickTypes>(&mut roster);
-    check_stream::<Trade>(&mut roster);
-    check_stream::<NewsArticle>(&mut roster);
+    check_stream::<TickLast>(&mut roster);
+    check_stream::<NewsHeadline>(&mut roster);
+    check_stream::<HistoricalNewsFrame>(&mut roster);
     check_stream::<NewsBulletin>(&mut roster);
     check_stream::<CancelOrder>(&mut roster);
     check_stream::<OrderStatus>(&mut roster);
     check_stream::<Executions>(&mut roster);
-    check_stream::<ExerciseOptions>(&mut roster);
     check_stream::<OrderUpdate>(&mut roster);
     check_stream::<Orders>(&mut roster);
+    check_stream::<CompletedOrder>(&mut roster);
     check_stream::<PlaceOrder>(&mut roster);
     check_stream::<Vec<ScannerData>>(&mut roster);
     check_stream::<WshEventData>(&mut roster);
@@ -270,4 +293,88 @@ fn collect_impls(headers: &[&str]) -> Vec<Vec<String>> {
         bucket.sort();
     }
     found
+}
+
+/// Each failure branch of [`check_decoder`], driven by a synthetic decoder, so a
+/// broken condition can't hide behind a production roster that happens to pass.
+#[test]
+fn check_decoder_reports_each_failure() {
+    use IncomingMessages::{Error as ErrorMessage, TickPrice, TickSize, TickSnapshotEnd};
+
+    struct Case {
+        name: &'static str,
+        declared: &'static [IncomingMessages],
+        end: &'static [IncomingMessages],
+        handled: &'static [IncomingMessages],
+        /// One fragment per expected failure, in report order; empty for none.
+        expected: &'static [&'static str],
+    }
+
+    let cases = [
+        Case {
+            name: "consistent decoder",
+            declared: &[TickPrice, TickSnapshotEnd],
+            end: &[TickSnapshotEnd],
+            handled: &[TickPrice],
+            expected: &[],
+        },
+        Case {
+            name: "declares a dispatcher-intercepted type",
+            declared: &[TickPrice, ErrorMessage],
+            end: &[],
+            handled: &[TickPrice],
+            expected: &["which the dispatcher intercepts"],
+        },
+        Case {
+            name: "end marker not declared",
+            declared: &[TickPrice],
+            end: &[TickSnapshotEnd],
+            handled: &[TickPrice],
+            expected: &["in END_MESSAGES but not in RESPONSE_MESSAGE_IDS"],
+        },
+        Case {
+            name: "end marker has a decode arm",
+            declared: &[TickPrice, TickSnapshotEnd],
+            end: &[TickSnapshotEnd],
+            handled: &[TickPrice, TickSnapshotEnd],
+            expected: &["`decode` arm for end marker"],
+        },
+        Case {
+            name: "end marker undeclared and with a decode arm",
+            declared: &[TickPrice],
+            end: &[TickSnapshotEnd],
+            handled: &[TickPrice, TickSnapshotEnd],
+            expected: &["in END_MESSAGES but not in RESPONSE_MESSAGE_IDS", "`decode` arm for end marker"],
+        },
+        Case {
+            name: "declared but unhandled",
+            declared: &[TickPrice, TickSize],
+            end: &[],
+            handled: &[TickPrice],
+            expected: &["but `decode` has no arm for it"],
+        },
+        Case {
+            name: "handled but undeclared",
+            declared: &[TickPrice],
+            end: &[],
+            handled: &[TickPrice, TickSize],
+            expected: &["but does not declare it"],
+        },
+    ];
+
+    for case in cases {
+        let failures = check_decoder("Synthetic", case.declared, case.end, |message| {
+            if case.handled.contains(&message.message_type()) {
+                Ok(())
+            } else {
+                Err(Error::unexpected_response(message))
+            }
+        });
+        assert!(
+            failures.len() == case.expected.len() && failures.iter().zip(case.expected).all(|(failure, text)| failure.contains(text)),
+            "{}: expected failures containing {:?}, got {failures:?}",
+            case.name,
+            case.expected
+        );
+    }
 }

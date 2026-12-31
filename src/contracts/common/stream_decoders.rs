@@ -4,10 +4,10 @@
 //! between sync and async versions, avoiding code duplication.
 
 use crate::common::error_helpers;
-use crate::common::request_helpers::CancellableOneShot;
+use crate::common::request_helpers::{CancellableOneShot, OneShotKind};
 use crate::contracts::*;
 use crate::messages::{IncomingMessages, ResponseMessage};
-use crate::protocol::{check_version, Features};
+use crate::protocol::Features;
 use crate::subscriptions::{DecoderContext, StreamDecoder};
 use crate::Error;
 
@@ -20,6 +20,7 @@ pub(crate) enum OptionPriceRequest {}
 impl CancellableOneShot for OptionPriceRequest {
     type Proto = crate::proto::TickOptionComputation;
     type Output = OptionComputation;
+    const KIND: OneShotKind = OneShotKind::Lookup;
 
     fn decode(payload: Self::Proto) -> Result<OptionComputation, Error> {
         decoders::decode_tick_option_computation_proto(payload)
@@ -36,6 +37,7 @@ pub(crate) enum ImpliedVolatilityRequest {}
 impl CancellableOneShot for ImpliedVolatilityRequest {
     type Proto = crate::proto::TickOptionComputation;
     type Output = OptionComputation;
+    const KIND: OneShotKind = OneShotKind::Lookup;
 
     fn decode(payload: Self::Proto) -> Result<OptionComputation, Error> {
         decoders::decode_tick_option_computation_proto(payload)
@@ -47,6 +49,19 @@ impl CancellableOneShot for ImpliedVolatilityRequest {
 }
 
 impl StreamDecoder<ContractDetails> for ContractDetails {
+    const RESPONSE_MESSAGE_IDS: &'static [IncomingMessages] = ContractDetailsWithLastTrade::RESPONSE_MESSAGE_IDS;
+    const END_MESSAGES: &'static [IncomingMessages] = ContractDetailsWithLastTrade::END_MESSAGES;
+
+    fn decode(context: &DecoderContext, message: &ResponseMessage) -> Result<ContractDetails, Error> {
+        ContractDetailsWithLastTrade::decode(context, message).map(|row| row.details)
+    }
+
+    fn cancel_message(server_version: i32, request_id: Option<i32>, context: Option<&DecoderContext>) -> Result<Option<Vec<u8>>, Error> {
+        ContractDetailsWithLastTrade::cancel_message(server_version, request_id, context)
+    }
+}
+
+impl StreamDecoder<ContractDetailsWithLastTrade> for ContractDetailsWithLastTrade {
     const RESPONSE_MESSAGE_IDS: &'static [IncomingMessages] = &[
         IncomingMessages::ContractData,
         IncomingMessages::BondContractData,
@@ -54,21 +69,22 @@ impl StreamDecoder<ContractDetails> for ContractDetails {
     ];
     const END_MESSAGES: &'static [IncomingMessages] = &[IncomingMessages::ContractDataEnd];
 
-    fn decode(_context: &DecoderContext, message: &ResponseMessage) -> Result<ContractDetails, Error> {
+    fn decode(_context: &DecoderContext, message: &ResponseMessage) -> Result<ContractDetailsWithLastTrade, Error> {
         match message.message_type() {
             IncomingMessages::ContractData => decoders::decode_contract_details(message),
             IncomingMessages::BondContractData => decoders::decode_bond_contract_details(message),
-            IncomingMessages::ContractDataEnd => Err(Error::EndOfStream),
             _ => Err(Error::unexpected_response(message)),
         }
     }
 
     /// Below server 215 TWS has no contract-details cancel, so dropping the
     /// subscription writes nothing.
-    fn cancel_message(server_version: i32, request_id: Option<i32>, _context: Option<&DecoderContext>) -> Result<Vec<u8>, Error> {
-        check_version(server_version, Features::CANCEL_CONTRACT_DATA)?;
+    fn cancel_message(server_version: i32, request_id: Option<i32>, _context: Option<&DecoderContext>) -> Result<Option<Vec<u8>>, Error> {
+        if !Features::CANCEL_CONTRACT_DATA.is_supported_by(server_version) {
+            return Ok(None);
+        }
         let request_id = error_helpers::require_request_id_for(request_id, "cancel contract details")?;
-        encoders::encode_cancel_contract_data(request_id)
+        encoders::encode_cancel_contract_data(request_id).map(Some)
     }
 }
 
@@ -82,7 +98,6 @@ impl StreamDecoder<OptionChain> for OptionChain {
     fn decode(_context: &DecoderContext, message: &ResponseMessage) -> Result<OptionChain, Error> {
         match message.message_type() {
             IncomingMessages::SecurityDefinitionOptionParameter => Ok(decoders::decode_option_chain(message)?),
-            IncomingMessages::SecurityDefinitionOptionParameterEnd => Err(Error::EndOfStream),
             _ => Err(Error::unexpected_response(message)),
         }
     }

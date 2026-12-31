@@ -25,6 +25,7 @@ mod sync_tests {
     use crate::server_versions;
     use crate::stubs::MessageBusStub;
     use crate::testdata::builders::market_data::historical_data_request;
+    use crate::Error;
 
     fn client_with_schedule() -> (Client, Arc<MessageBusStub>) {
         let bus = Arc::new(MessageBusStub::with_ordered_responses(schedule_response()));
@@ -37,7 +38,7 @@ mod sync_tests {
         let (client, bus) = client_with_schedule();
         let contract = Contract::stock("AAPL").build();
 
-        client.historical_schedules(&contract, 7.days()).fetch().expect("fetch failed");
+        client.historical_schedule(&contract, 7.days()).fetch().expect("fetch failed");
 
         assert_eq!(request_message_count(&bus), 1);
         assert_request(
@@ -60,7 +61,7 @@ mod sync_tests {
         let end = datetime!(2026-04-15 0:00 UTC);
 
         client
-            .historical_schedules(&contract, 30.days())
+            .historical_schedule(&contract, 30.days())
             .ending(end)
             .fetch()
             .expect("fetch failed");
@@ -79,6 +80,20 @@ mod sync_tests {
     }
 
     #[test]
+    fn ending_on_continuous_future_errors() {
+        let (client, bus) = client_with_schedule();
+        let contract = Contract::continuous_futures("ES").build();
+
+        let result = client
+            .historical_schedule(&contract, 5.days())
+            .ending(datetime!(2026-11-13 20:00 UTC))
+            .fetch();
+
+        assert!(matches!(result, Err(Error::InvalidArgument(_))), "got: {result:?}");
+        assert_eq!(request_message_count(&bus), 0, "nothing sent");
+    }
+
+    #[test]
     fn trading_hours_sets_use_rth() {
         for (name, trading_hours, use_rth) in [
             ("explicit Regular", TradingHours::Regular, true),
@@ -88,7 +103,7 @@ mod sync_tests {
             let contract = Contract::stock("AAPL").build();
 
             client
-                .historical_schedules(&contract, 7.days())
+                .historical_schedule(&contract, 7.days())
                 .trading_hours(trading_hours)
                 .fetch()
                 .unwrap_or_else(|e| panic!("{name}: fetch failed: {e}"));
@@ -115,13 +130,14 @@ mod async_tests {
 
     use super::schedule_response;
     use crate::client::r#async::Client;
-    use crate::common::test_utils::helpers::assert_request;
+    use crate::common::test_utils::helpers::{assert_request, request_message_count};
     use crate::contracts::Contract;
     use crate::market_data::historical::{BarSize, Duration, ToDuration, WhatToShow};
     use crate::market_data::TradingHours;
     use crate::server_versions;
     use crate::stubs::MessageBusStub;
     use crate::testdata::builders::market_data::historical_data_request;
+    use crate::Error;
 
     fn client_with_schedule() -> (Client, Arc<MessageBusStub>) {
         let bus = Arc::new(MessageBusStub::with_ordered_responses(schedule_response()));
@@ -134,7 +150,7 @@ mod async_tests {
         let (client, bus) = client_with_schedule();
         let contract = Contract::stock("AAPL").build();
 
-        client.historical_schedules(&contract, 7.days()).fetch().await.expect("fetch failed");
+        client.historical_schedule(&contract, 7.days()).fetch().await.expect("fetch failed");
 
         assert_request(
             &bus,
@@ -156,7 +172,7 @@ mod async_tests {
         let end = datetime!(2026-04-15 0:00 UTC);
 
         client
-            .historical_schedules(&contract, 30.days())
+            .historical_schedule(&contract, 30.days())
             .ending(end)
             .fetch()
             .await
@@ -176,6 +192,21 @@ mod async_tests {
     }
 
     #[tokio::test]
+    async fn ending_on_continuous_future_errors() {
+        let (client, bus) = client_with_schedule();
+        let contract = Contract::continuous_futures("ES").build();
+
+        let result = client
+            .historical_schedule(&contract, 5.days())
+            .ending(datetime!(2026-11-13 20:00 UTC))
+            .fetch()
+            .await;
+
+        assert!(matches!(result, Err(Error::InvalidArgument(_))), "got: {result:?}");
+        assert_eq!(request_message_count(&bus), 0, "nothing sent");
+    }
+
+    #[tokio::test]
     async fn trading_hours_sets_use_rth() {
         for (name, trading_hours, use_rth) in [
             ("explicit Regular", TradingHours::Regular, true),
@@ -185,7 +216,7 @@ mod async_tests {
             let contract = Contract::stock("AAPL").build();
 
             client
-                .historical_schedules(&contract, 7.days())
+                .historical_schedule(&contract, 7.days())
                 .trading_hours(trading_hours)
                 .fetch()
                 .await

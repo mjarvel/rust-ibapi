@@ -1,5 +1,5 @@
-use crate::accounts::types::{AccountGroup, AccountId, ContractId, ModelCode};
-use crate::accounts::{FaDataType, LedgerOnly, ServerLogLevel};
+use crate::accounts::{AccountGroup, AccountId, FaDataType, LedgerOnly, ModelCode, ServerLogLevel};
+use crate::contracts::ContractId;
 use crate::messages::OutgoingMessages;
 use crate::Error;
 
@@ -25,8 +25,15 @@ pub(in crate::accounts) fn encode_request_account_summary(request_id: i32, group
     ))
 }
 
+/// Sent as a text frame, not protobuf: the 4-byte message id, then the version and the request id,
+/// each NUL-terminated. IB Gateway ignores the protobuf form, so each summary kept its slot and
+/// the third `account_summary` on a connection drew error 322; the text form frees it
+/// (`docs/wire-facts/accounts.md#ib-gateway-ignores-the-protobuf-account-summary-cancel`).
 pub(in crate::accounts) fn encode_cancel_account_summary(request_id: i32) -> Result<Vec<u8>, Error> {
-    crate::proto::encoders::encode_cancel_by_id!(request_id, CancelAccountSummary, OutgoingMessages::CancelAccountSummary)
+    const VERSION: i32 = 1;
+    let mut frame = (OutgoingMessages::CancelAccountSummary as i32).to_be_bytes().to_vec();
+    frame.extend_from_slice(format!("{VERSION}\0{request_id}\0").as_bytes());
+    Ok(frame)
 }
 
 pub(in crate::accounts) fn encode_request_pnl(request_id: i32, account: &AccountId, model_code: Option<&ModelCode>) -> Result<Vec<u8>, Error> {
@@ -105,12 +112,17 @@ pub(in crate::accounts) fn encode_request_account_updates(subscribe: bool, accou
     ))
 }
 
-pub(in crate::accounts) fn encode_cancel_account_updates() -> Result<Vec<u8>, Error> {
+/// The unsubscribe names the account, as the reference client's
+/// `reqAccountUpdates(false, acctCode)` does. An IB Gateway managing several
+/// accounts ignores it without the account; a single-account login does not
+/// (docs/wire-facts/accounts.md).
+pub(in crate::accounts) fn encode_cancel_account_updates(account: Option<&AccountId>) -> Result<Vec<u8>, Error> {
     use crate::messages::encode_protobuf_message;
+    use crate::proto::encoders::some_str;
     use prost::Message;
     let request = crate::proto::AccountDataRequest {
         subscribe: Some(false),
-        acct_code: None,
+        acct_code: account.and_then(|account| some_str(account)),
     };
     Ok(encode_protobuf_message(
         OutgoingMessages::RequestAccountData as i32,

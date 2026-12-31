@@ -343,6 +343,20 @@ fn decode_account_multi_value_proto_via_builder() {
 }
 
 #[test]
+fn decode_account_multi_value_proto_keeps_ledger_prefix() {
+    use crate::testdata::builders::accounts::account_update_multi;
+    use crate::testdata::builders::ResponseProtoEncoder;
+
+    let p = account_update_multi().key("$LEDGER-CashBalance").currency("BASE").to_proto();
+
+    let result = super::decode_account_multi_value_proto(p).unwrap();
+
+    assert_eq!(result.key, "$LEDGER-CashBalance");
+    assert!(result.has_ledger_prefix());
+    assert_eq!(result.base_key(), "CashBalance");
+}
+
+#[test]
 fn decode_pnl_proto_via_builder() {
     use crate::testdata::builders::accounts::pnl;
     use crate::testdata::builders::ResponseProtoEncoder;
@@ -428,9 +442,9 @@ fn decode_family_codes_proto_works() {
 
     let result = super::decode_family_codes_proto(proto_msg).unwrap();
     assert_eq!(result.len(), 2);
-    assert_eq!(result[0].account_id, "DU1111");
+    assert_eq!(result[0].account, "DU1111");
     assert_eq!(result[0].family_code, "FAM_A");
-    assert_eq!(result[1].account_id, "DU2222");
+    assert_eq!(result[1].account, "DU2222");
     assert_eq!(result[1].family_code, "FAM_B");
 }
 
@@ -495,7 +509,7 @@ fn decode_receive_fa_rejects_invalid_fa_data_type() {
         xml: Some("<bad/>".into()),
     };
     let err = super::decode_receive_fa_proto(p).unwrap_err();
-    assert!(matches!(err, super::Error::Parse(_, _, _)), "got {err:?}");
+    assert!(matches!(err, super::Error::Parse { .. }), "got {err:?}");
 }
 
 #[test]
@@ -505,7 +519,7 @@ fn decode_receive_fa_rejects_missing_fa_data_type() {
         xml: Some("<groups/>".into()),
     };
     let err = super::decode_receive_fa_proto(p).unwrap_err();
-    assert!(matches!(err, super::Error::Parse(_, _, _)), "got {err:?}");
+    assert!(matches!(err, super::Error::Parse { .. }), "got {err:?}");
 }
 
 #[test]

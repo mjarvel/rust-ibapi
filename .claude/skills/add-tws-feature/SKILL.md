@@ -8,7 +8,7 @@ argument-hint: "[C# method or field, e.g. reqUserInfo or Order.conditionsInclude
 
 Target: `$ARGUMENTS`. The worked example with code is
 [Extending the API](../../../docs/extending-api.md#adding-new-api-functionality) (steps 1–9);
-this skill is the order of work and the checks around it. Ship with `/ship`.
+this skill is the order of work and the checks around it. Land with `/land`.
 
 **C# reference**: `tws-api/source/csharpclient/client/` in the IBKR TWS API distribution (the
 maintainer's checkout: `/Users/wboayue/projects/tws-api/`). Protos: `tws-api/source/proto/`.
@@ -86,13 +86,13 @@ Order: types → message ids → registration → encoder → decoder → sync �
     checked by `decoder_roster_is_complete`
   - request ids come from `mint_request_id()`, never a caller
     ([id partition](../../../docs/rules/wire/id-partition.md))
-- **Encoder helpers**: reuse `ToField` (`src/lib.rs`) and `some_str` & co.
+- **Encoder helpers**: reuse `ToField` (`src/messages/to_field.rs`) and `some_str` & co.
   (`src/proto/encoders.rs`); add missing ones there, not locally. Mirror `EClientUtils`'s
   "set only when" conditions exactly.
 - **Field typing** ([wire enum typing](../../../docs/rules/wire/enum-typing.md)):
   - Required (`Error::Parse` when absent) only if C# drops the frame, or a default would
-    fabricate a plausible wrong value. Otherwise tolerate: `Option`, or an open enum's
-    `Unknown`/`Other("")`. A decode error ends a long-lived stream.
+    fabricate a plausible wrong value. Otherwise tolerate: `Option` for absent, an open
+    enum's `Unknown` for an unrecognized value. A decode error ends a long-lived stream.
   - Enum only after the fixtures or C# show a fixed vocabulary; on a streaming path, open
     (`fallback Unknown`).
 - **Public API shape**: three parameters or fewer, else a builder
@@ -123,6 +123,8 @@ Order: types → message ids → registration → encoder → decoder → sync �
   can't catch a missing routing entry.
 - `CHANGELOG.md` under `## [Unreleased]`
   ([changelog entry](../../../docs/rules/docs/changelog-entry.md)).
+- A breaking change also adds its section to the next major's migration guide: unnumbered, at the end of its area, with a classed Contents row, cited by anchor link
+  ([user docs sync](../../../docs/rules/docs/user-docs-sync.md)).
 
 ## 7. Verify live
 
@@ -131,4 +133,4 @@ observable behavior on a paper account ([integration tests](../../../docs/integr
 For anything C# didn't settle (units, accepted values, absent-field defaults), `/live-probe`,
 and record the result in `docs/wire-facts/`.
 
-Then `/ship`: wire changes also need the integration crate builds.
+Then `/land`: wire changes also need the integration crate builds.

@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-use crate::orders::{OrderId, TimeInForce};
+use crate::builder::ValidationError;
 
 /// Order IDs from [`AttachedOrdersBuilder::submit`](crate::orders::AttachedOrdersBuilder).
 ///
@@ -11,11 +11,11 @@ use crate::orders::{OrderId, TimeInForce};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct AttachedOrderIds {
     /// The parent order ID
-    pub parent: OrderId,
+    pub parent: i32,
     /// The preset stop-loss order ID, if requested
-    pub stop_loss: Option<OrderId>,
+    pub stop_loss: Option<i32>,
     /// The preset profit-taker order ID, if requested
-    pub profit_taker: Option<OrderId>,
+    pub profit_taker: Option<i32>,
 }
 
 /// Represents the order IDs for a bracket order
@@ -25,31 +25,47 @@ pub struct AttachedOrderIds {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct BracketOrderIds {
     /// The parent order ID
-    pub parent: OrderId,
+    pub parent: i32,
     /// The take profit order ID
-    pub take_profit: OrderId,
+    pub take_profit: i32,
     /// The stop loss order ID
-    pub stop_loss: OrderId,
+    pub stop_loss: i32,
 }
 
 impl BracketOrderIds {
     /// Creates a new BracketOrderIds
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ibapi::orders::BracketOrderIds;
+    ///
+    /// let ids = BracketOrderIds::new(100, 101, 102);
+    /// assert_eq!(ids.parent, 100);
+    /// assert_eq!(ids.take_profit, 101);
+    /// assert_eq!(ids.stop_loss, 102);
+    /// ```
     pub fn new(parent: i32, take_profit: i32, stop_loss: i32) -> Self {
         Self {
-            parent: OrderId(parent),
-            take_profit: OrderId(take_profit),
-            stop_loss: OrderId(stop_loss),
+            parent,
+            take_profit,
+            stop_loss,
         }
     }
 
     /// Returns all order IDs as a vector
-    pub fn as_vec(&self) -> Vec<OrderId> {
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ibapi::orders::BracketOrderIds;
+    ///
+    /// let ids = BracketOrderIds::new(100, 101, 102);
+    /// // Parent, take-profit, stop-loss: the order `submit_all` sends them in.
+    /// assert_eq!(ids.as_vec(), vec![100, 101, 102]);
+    /// ```
+    pub fn as_vec(&self) -> Vec<i32> {
         vec![self.parent, self.take_profit, self.stop_loss]
-    }
-
-    /// Returns all order IDs as i32 values
-    pub fn as_i32_vec(&self) -> Vec<i32> {
-        vec![self.parent.0, self.take_profit.0, self.stop_loss.0]
     }
 }
 
@@ -82,9 +98,8 @@ impl From<[i32; 3]> for BracketOrderIds {
 }
 
 /// Represents a quantity of shares/contracts
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Serialize, Deserialize)]
-pub struct Quantity(f64);
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Quantity(f64);
 
 impl Quantity {
     /// Create a validated quantity ensuring it is positive and finite.
@@ -102,9 +117,8 @@ impl Quantity {
 }
 
 /// Represents a price value
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Serialize, Deserialize)]
-pub struct Price(f64);
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Price(f64);
 
 impl Price {
     /// Create a validated price ensuring it is finite.
@@ -123,14 +137,23 @@ impl Price {
 
 /// How far a trailing stop trails the market.
 ///
-/// Taken by [`OrderBuilder::trailing_stop`](crate::orders::OrderBuilder::trailing_stop) and
-/// [`OrderBuilder::trailing_stop_limit`](crate::orders::OrderBuilder::trailing_stop_limit).
+/// The `Order` fields it sets depend on the path:
+///
+/// - [`OrderBuilder::trailing_stop`](crate::orders::OrderBuilder::trailing_stop) and
+///   [`OrderBuilder::trailing_stop_limit`](crate::orders::OrderBuilder::trailing_stop_limit):
+///   `Amount` sets [`Order::aux_price`](crate::orders::Order::aux_price), `Percent` sets
+///   [`Order::trailing_percent`](crate::orders::Order::trailing_percent).
+/// - [`AdjustTo::Trail`](crate::orders::order_builder::AdjustTo::Trail), the trailing target of
+///   [`attach_adjustable_stop`](crate::orders::order_builder::attach_adjustable_stop): either
+///   variant sets [`Order::adjusted_trailing_amount`](crate::orders::Order::adjusted_trailing_amount),
+///   and [`Order::adjustable_trailing_unit`](crate::orders::Order::adjustable_trailing_unit)
+///   records which one.
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum TrailBy {
-    /// Trail by a fixed price amount. Sent as `Order::aux_price`.
+    /// Trail by a fixed price amount.
     Amount(f64),
-    /// Trail by a percentage of the market price. Sent as `Order::trailing_percent`.
+    /// Trail by a percentage of the market price.
     Percent(f64),
 }
 
@@ -168,277 +191,6 @@ pub struct BracketPrices {
     /// Stop price of the stop-loss order.
     pub stop_loss: f64,
 }
-
-/// Order types supported by Interactive Brokers
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum OrderType {
-    // Basic Orders
-    /// Market order executed immediately at the best available price.
-    Market,
-    /// Limit order with a maximum/minimum execution price.
-    Limit,
-    /// Stop order that triggers a market order once the stop price is hit.
-    Stop,
-    /// Stop-limit order that triggers a limit order at the stop price.
-    StopLimit,
-
-    // Trailing Orders
-    /// Trailing stop order with a moving stop offset.
-    TrailingStop,
-    /// Trailing stop-limit order with both stop and limit offsets.
-    TrailingStopLimit,
-
-    // Time-based Orders
-    /// Market-on-close order.
-    MarketOnClose,
-    /// Limit-on-close order.
-    LimitOnClose,
-    /// Market-on-open order.
-    MarketOnOpen,
-    /// Limit-on-open order.
-    LimitOnOpen,
-    /// Auction order routed to an exchange auction.
-    AtAuction,
-
-    // Touched Orders
-    /// Market-if-touched order.
-    MarketIfTouched,
-    /// Limit-if-touched order.
-    LimitIfTouched,
-
-    // Protected Orders
-    /// Market order with price protection.
-    MarketWithProtection,
-    /// Stop order with price protection.
-    StopWithProtection,
-
-    // Market Variants
-    /// Market-to-limit order that becomes a limit order if not filled.
-    MarketToLimit,
-    /// Midprice order targeting the NBBO midpoint.
-    Midprice,
-
-    // Pegged Orders
-    /// Pegged-to-market order following the best quote.
-    PeggedToMarket,
-    /// Pegged-to-stock order for option hedging.
-    PeggedToStock,
-    /// Pegged-to-midpoint order tracking the midpoint.
-    PeggedToMidpoint,
-    /// Pegged-to-benchmark order using a benchmark price.
-    PeggedToBenchmark,
-    /// Peg to best order.
-    PegBest,
-
-    // Relative Orders
-    /// Relative (pegged) order offset from the best price.
-    Relative,
-    /// Passive relative order posting liquidity.
-    PassiveRelative,
-
-    // Special Orders
-    /// Volatility order for options.
-    Volatility,
-    /// Box-top order that converts to market at the best price.
-    BoxTop,
-
-    // Combo Orders (special handling required)
-    /// Limit order for combo legs.
-    ComboLimit,
-    /// Market order for combo legs.
-    ComboMarket,
-    /// Relative + limit order for combo legs.
-    RelativeLimitCombo,
-    /// Relative + market order for combo legs.
-    RelativeMarketCombo,
-}
-
-impl OrderType {
-    /// Return the TWS API string identifier for this order type.
-    pub fn as_str(&self) -> &str {
-        match self {
-            // Basic Orders
-            Self::Market => "MKT",
-            Self::Limit => "LMT",
-            Self::Stop => "STP",
-            Self::StopLimit => "STP LMT",
-
-            // Trailing Orders
-            Self::TrailingStop => "TRAIL",
-            Self::TrailingStopLimit => "TRAIL LIMIT",
-
-            // Time-based Orders
-            Self::MarketOnClose => "MOC",
-            Self::LimitOnClose => "LOC",
-            Self::MarketOnOpen => "MKT",
-            Self::LimitOnOpen => "LMT",
-            Self::AtAuction => "MTL",
-
-            // Touched Orders
-            Self::MarketIfTouched => "MIT",
-            Self::LimitIfTouched => "LIT",
-
-            // Protected Orders
-            Self::MarketWithProtection => "MKT PRT",
-            Self::StopWithProtection => "STP PRT",
-
-            // Market Variants
-            Self::MarketToLimit => "MTL",
-            Self::Midprice => "MIDPRICE",
-
-            // Pegged Orders
-            Self::PeggedToMarket => "PEG MKT",
-            Self::PeggedToStock => "PEG STK",
-            Self::PeggedToMidpoint => "PEG MID",
-            Self::PeggedToBenchmark => "PEG BENCH",
-            Self::PegBest => "PEG BEST",
-
-            // Relative Orders
-            Self::Relative => "REL",
-            Self::PassiveRelative => "PASSV REL",
-
-            // Special Orders
-            Self::Volatility => "VOL",
-            Self::BoxTop => "BOX TOP",
-
-            // Combo Orders
-            Self::ComboLimit => "LMT",
-            Self::ComboMarket => "MKT",
-            Self::RelativeLimitCombo => "REL + LMT",
-            Self::RelativeMarketCombo => "REL + MKT",
-        }
-    }
-
-    /// The time in force this type is made of, for the types `as_str` sends as a plain
-    /// `MKT` / `LMT` / `MTL`.
-    pub(crate) fn implied_time_in_force(&self) -> Option<TimeInForce> {
-        match self {
-            Self::MarketOnOpen | Self::LimitOnOpen => Some(TimeInForce::OnOpen),
-            Self::AtAuction => Some(TimeInForce::Auction),
-            _ => None,
-        }
-    }
-
-    /// Returns true if this order type requires a limit price
-    pub fn requires_limit_price(&self) -> bool {
-        matches!(
-            self,
-            Self::Limit
-                | Self::StopLimit
-                | Self::LimitOnClose
-                | Self::LimitOnOpen
-                | Self::LimitIfTouched
-                | Self::ComboLimit
-                | Self::RelativeLimitCombo
-                | Self::AtAuction // TrailingStopLimit uses limit_price_offset, not limit_price
-        )
-    }
-
-    /// Returns true if this order type requires a stop/aux price
-    pub fn requires_aux_price(&self) -> bool {
-        matches!(
-            self,
-            Self::Stop
-                | Self::StopLimit
-                | Self::MarketIfTouched
-                | Self::LimitIfTouched
-                | Self::StopWithProtection
-                | Self::TrailingStop
-                | Self::TrailingStopLimit
-                | Self::Relative
-                | Self::PassiveRelative
-                | Self::PeggedToMarket
-        )
-    }
-
-    // `build()` sends a price field only for the types below, so one left by an earlier
-    // order-type setter is dropped. Sets follow C# `OrderSamples.cs`, plus `limit_price` for
-    // PEG BEST and an `aux_price` offset on the REL combos, which only `.order_type(..)` can carry.
-
-    /// Types whose stop price the builder sends as `aux_price`.
-    pub(crate) fn uses_stop_price(&self) -> bool {
-        matches!(self, Self::Stop | Self::StopLimit | Self::StopWithProtection)
-    }
-
-    /// Types that send `limit_price`, required or as an optional cap.
-    pub(crate) fn uses_limit_price(&self) -> bool {
-        self.requires_limit_price() || matches!(self, Self::Midprice | Self::Relative | Self::PeggedToMidpoint | Self::PegBest)
-    }
-
-    /// Types that send `aux_price` as a trigger, offset or trail amount.
-    pub(crate) fn uses_aux_price(&self) -> bool {
-        self.requires_aux_price() || matches!(self, Self::PeggedToMidpoint | Self::RelativeLimitCombo | Self::RelativeMarketCombo)
-    }
-
-    /// Types that send `trailing_percent` and `trail_stop_price`.
-    pub(crate) fn uses_trail(&self) -> bool {
-        matches!(self, Self::TrailingStop | Self::TrailingStopLimit)
-    }
-}
-
-/// Validation errors
-#[derive(Debug, Clone, PartialEq)]
-pub enum ValidationError {
-    /// Quantity must be positive and finite.
-    InvalidQuantity(f64),
-    /// Price must be finite (not NaN or infinity).
-    InvalidPrice(f64),
-    /// Required builder field was not supplied.
-    MissingRequiredField(&'static str),
-    /// Combination of inputs violates broker rules.
-    InvalidCombination(String),
-    /// Stop price conflicts with current market context.
-    InvalidStopPrice {
-        /// Stop trigger price supplied by caller.
-        stop: f64,
-        /// Reference market price used for validation.
-        current: f64,
-    },
-    /// Limit price conflicts with current market context.
-    InvalidLimitPrice {
-        /// Limit price supplied by caller.
-        limit: f64,
-        /// Reference market price used for validation.
-        current: f64,
-    },
-    /// Bracket order configuration is invalid.
-    InvalidBracketOrder(String),
-    /// Percentage value outside allowed range (10-50%).
-    InvalidPercentage {
-        /// The field name (e.g., "max_pct_vol", "pct_vol").
-        field: &'static str,
-        /// The invalid value provided.
-        value: f64,
-        /// Minimum allowed value.
-        min: f64,
-        /// Maximum allowed value.
-        max: f64,
-    },
-}
-
-impl fmt::Display for ValidationError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidQuantity(q) => write!(f, "Invalid quantity: {}", q),
-            Self::InvalidPrice(p) => write!(f, "Invalid price: {}", p),
-            Self::MissingRequiredField(field) => write!(f, "Missing required field: {}", field),
-            Self::InvalidCombination(msg) => write!(f, "Invalid combination: {}", msg),
-            Self::InvalidStopPrice { stop, current } => {
-                write!(f, "Invalid stop price {} for current price {}", stop, current)
-            }
-            Self::InvalidLimitPrice { limit, current } => {
-                write!(f, "Invalid limit price {} for current price {}", limit, current)
-            }
-            Self::InvalidBracketOrder(msg) => write!(f, "Invalid bracket order: {}", msg),
-            Self::InvalidPercentage { field, value, min, max } => {
-                write!(f, "Invalid {}: {} (must be between {} and {})", field, value, min, max)
-            }
-        }
-    }
-}
-
-impl std::error::Error for ValidationError {}
 
 #[cfg(test)]
 #[path = "types_tests.rs"]

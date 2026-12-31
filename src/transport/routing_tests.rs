@@ -16,7 +16,7 @@ fn decoded_error_default() {
     assert_eq!(d.error_code, 0);
     assert_eq!(d.error_message, "");
     assert_eq!(d.error_time, None);
-    assert_eq!(d.advanced_order_reject_json, "");
+    assert_eq!(d.advanced_order_reject_json, None);
 }
 
 #[test]
@@ -29,13 +29,13 @@ fn notice_from_decoded_preserves_rich_payload() {
         error_code: 2104,
         error_message: "Market data farm OK".into(),
         error_time: Some(1_700_000_000_000),
-        advanced_order_reject_json: "{\"reject\":1}".into(),
+        advanced_order_reject_json: Some("{\"reject\":1}".into()),
     };
     let notice = Notice::from(payload);
 
     assert_eq!(notice.code, 2104);
     assert_eq!(notice.message, "Market data farm OK");
-    assert_eq!(notice.advanced_order_reject_json, "{\"reject\":1}");
+    assert_eq!(notice.advanced_order_reject_json.as_deref(), Some("{\"reject\":1}"));
     let expected = OffsetDateTime::from_unix_timestamp_nanos(1_700_000_000_000_i128 * 1_000_000).unwrap();
     assert_eq!(notice.error_time, Some(expected));
 }
@@ -44,19 +44,19 @@ fn notice_from_decoded_preserves_rich_payload() {
 fn notice_from_decoded_missing_optionals() {
     use crate::messages::Notice;
 
-    // Old format: error_time absent, JSON empty. Conversion preserves both.
+    // error_time and reject JSON absent. Conversion preserves both.
     let payload = DecodedError {
         request_id: -1,
         error_code: 200,
         error_message: "no security".into(),
         error_time: None,
-        advanced_order_reject_json: String::new(),
+        advanced_order_reject_json: None,
     };
     let notice = Notice::from(payload);
 
     assert_eq!(notice.code, 200);
     assert_eq!(notice.error_time, None);
-    assert_eq!(notice.advanced_order_reject_json, "");
+    assert_eq!(notice.advanced_order_reject_json, None);
 }
 
 #[test]
@@ -68,7 +68,7 @@ fn error_from_decoded_projects_to_notice() {
         error_code: 200,
         error_message: "no security".into(),
         error_time: None,
-        advanced_order_reject_json: String::new(),
+        advanced_order_reject_json: None,
     };
     let err = crate::Error::from(payload);
 
@@ -125,10 +125,34 @@ fn determine_routing_error_protobuf() {
             assert_eq!(payload.error_code, 2100);
             assert_eq!(payload.error_message, "Market data farm connection is OK");
             assert_eq!(payload.error_time, Some(1700000000000));
-            assert_eq!(payload.advanced_order_reject_json, "{\"hint\":\"check filters\"}");
+            assert_eq!(payload.advanced_order_reject_json.as_deref(), Some("{\"hint\":\"check filters\"}"));
         }
         routing => panic!("Expected Error routing, got {routing:?}"),
     }
+}
+
+#[test]
+fn empty_reject_json_is_none_in_routing_and_notice_from_response() {
+    // TWS may send the field present but empty; it decodes the same as absent.
+    let mut envelope = error_envelope(Some(42), Some(201), "Order rejected");
+    envelope.advanced_order_reject_json = Some(String::new());
+    let message = proto_response(IncomingMessages::Error, envelope.encode_to_vec());
+
+    match determine_routing(&message) {
+        RoutingDecision::Error(payload) => assert_eq!(payload.advanced_order_reject_json, None),
+        routing => panic!("Expected Error routing, got {routing:?}"),
+    }
+    assert_eq!(crate::messages::Notice::from(&message).advanced_order_reject_json, None);
+}
+
+#[test]
+fn notice_from_response_message_carries_reject_json() {
+    let mut envelope = error_envelope(Some(42), Some(201), "Order rejected");
+    envelope.advanced_order_reject_json = Some("{\"reason\":\"x\"}".to_string());
+    let message = proto_response(IncomingMessages::Error, envelope.encode_to_vec());
+
+    let notice = crate::messages::Notice::from(&message);
+    assert_eq!(notice.advanced_order_reject_json.as_deref(), Some("{\"reason\":\"x\"}"));
 }
 
 #[test]
@@ -143,7 +167,7 @@ fn determine_routing_error_protobuf_unspecified_id() {
             assert_eq!(payload.error_code, 2104);
             assert_eq!(payload.error_message, "Market data farm connection is OK");
             assert_eq!(payload.error_time, None);
-            assert_eq!(payload.advanced_order_reject_json, "");
+            assert_eq!(payload.advanced_order_reject_json, None);
         }
         routing => panic!("Expected Error routing, got {routing:?}"),
     }
@@ -257,12 +281,12 @@ fn classify_error_order_cancelled_routed_is_notice() {
 fn is_informational_code_system_message_codes() {
     // System messages report a connection-wide state change, never a failed
     // request, so they route as notices.
-    for code in crate::messages::SYSTEM_MESSAGE_CODES {
+    for &code in crate::messages::SYSTEM_MESSAGE_CODES {
         assert!(is_informational_code(code, ""), "system code {code} should route as a notice");
     }
 
     // Neighbors of the connectivity codes stay hard errors.
-    for code in [1099, 1103, 1299, 1301] {
+    for code in [1099, 1103, 1105, 1299, 1301] {
         assert!(!is_informational_code(code, ""), "code {code} should not route as a notice");
     }
 }
@@ -316,7 +340,7 @@ fn order_update_notice_gating() {
         error_code: 201,
         error_message: "Order rejected".into(),
         error_time: None,
-        advanced_order_reject_json: String::new(),
+        advanced_order_reject_json: None,
     };
 
     let notice = order_update_notice(&payload).expect("order-bound error should produce a notice");
@@ -334,6 +358,41 @@ fn order_update_notice_gating() {
         ..payload
     };
     assert!(order_update_notice(&request_less).is_none());
+}
+
+/// Code 100 carries the wire type of the over-rate message as its id (live:
+/// 209 and 259), so it decodes as request-less; any other code keeps its id.
+#[test]
+fn decode_error_envelope_clears_message_rate_id() {
+    use crate::messages::MESSAGE_RATE_EXCEEDED_CODE;
+
+    let decode = |code| decode_error_envelope(&error_envelope(Some(209), Some(code), "").encode_to_vec()).unwrap();
+    assert_eq!(decode(MESSAGE_RATE_EXCEEDED_CODE).request_id, UNSPECIFIED_REQUEST_ID);
+    assert_eq!(decode(201).request_id, 209);
+}
+
+/// Whatever id a code-100 frame carries, it is a notice for the notice stream,
+/// with no id, and no order-update copy.
+#[test]
+fn classify_error_message_rate_is_notice_only() {
+    use crate::messages::MESSAGE_RATE_EXCEEDED_CODE;
+
+    for request_id in [209, 259, RequestId::nth(3).raw(), UNSPECIFIED_REQUEST_ID] {
+        let envelope = error_envelope(
+            Some(request_id),
+            Some(MESSAGE_RATE_EXCEEDED_CODE),
+            "Max rate of messages per second has been exceeded:max=50 rec=109 (1)",
+        );
+        let payload = decode_error_envelope(&envelope.encode_to_vec()).unwrap();
+        assert!(order_update_notice(&payload).is_none(), "id {request_id}");
+        match classify_error(payload) {
+            ErrorDisposition::NoticeOnly(notice) => {
+                assert_eq!(notice.code, MESSAGE_RATE_EXCEEDED_CODE, "id {request_id}");
+                assert_eq!(notice.request_id, None, "id {request_id}");
+            }
+            other => panic!("id {request_id}: expected NoticeOnly, got {other:?}"),
+        }
+    }
 }
 
 /// An error frame's id picks the request or order side by range.
@@ -616,6 +675,38 @@ fn determine_routing_protobuf_market_data_type() {
 }
 
 #[test]
+fn determine_routing_protobuf_reroute() {
+    // Declared by the `TickTypes` / `MarketDepths` decoders; without a
+    // `text_request_id_field` entry both fell through to ByMessageType and
+    // were dropped as unroutable.
+    let cases = [
+        (
+            IncomingMessages::RerouteMktDataReq,
+            crate::proto::RerouteMarketDataRequest {
+                req_id: Some(9002),
+                ..Default::default()
+            }
+            .encode_to_vec(),
+        ),
+        (
+            IncomingMessages::RerouteMktDepthReq,
+            crate::proto::RerouteMarketDepthRequest {
+                req_id: Some(9002),
+                ..Default::default()
+            }
+            .encode_to_vec(),
+        ),
+    ];
+    for (message_type, bytes) in cases {
+        let message = proto_response(message_type, bytes);
+        match determine_routing(&message) {
+            RoutingDecision::ByRequestId(id) => assert_eq!(id, 9002, "{message_type:?}"),
+            routing => panic!("Expected ByRequestId(9002) for {message_type:?}, got {routing:?}"),
+        }
+    }
+}
+
+#[test]
 fn first_unroutable_by_request_id_accepts_registered_types() {
     // The two ways in, one per arm of `routable_to_request_id_subscription`.
     let declared = &[
@@ -705,8 +796,26 @@ fn order_routing_strategy_for_own_and_foreign_frames() {
         (M::OpenOrderEnd, S::SharedOnly, S::SharedOnly),
     ];
     for (message_type, own, foreign) in cases {
-        assert_eq!(order_routing_strategy(message_type, false), own, "{message_type:?} own");
-        assert_eq!(order_routing_strategy(message_type, true), foreign, "{message_type:?} foreign");
+        assert_eq!(order_routing_strategy(message_type, false, false), own, "{message_type:?} own");
+        assert_eq!(order_routing_strategy(message_type, true, false), foreign, "{message_type:?} foreign");
+    }
+}
+
+#[test]
+fn order_routing_strategy_for_requested_executions() {
+    use IncomingMessages as M;
+    use OrderRoutingStrategy as S;
+    // (message type, foreign, request id in the request range, strategy)
+    let cases = [
+        ("live fill (-1)", M::ExecutionData, false, false, S::ExecutionData),
+        ("executions reply row", M::ExecutionData, false, true, S::ByRequestId),
+        ("foreign reply row", M::ExecutionData, true, true, S::ByRequestId),
+        ("reply end marker", M::ExecutionDataEnd, false, true, S::ExecutionDataEnd),
+        // Only `ExecutionData` reads the flag.
+        ("status", M::OrderStatus, false, true, S::OrderAndShared),
+    ];
+    for (name, message_type, foreign, requested, expected) in cases {
+        assert_eq!(order_routing_strategy(message_type, foreign, requested), expected, "{name}");
     }
 }
 
@@ -727,5 +836,87 @@ fn is_foreign_compares_client_ids() {
     ];
     for (name, client_id, expected) in cases {
         assert_eq!(is_foreign(&status(client_id), 28), expected, "{name}");
+    }
+}
+
+/// A request-less 1104 names the orders TWS has not created (#1322): it goes
+/// to the notice stream and to each named order, never failing one-shots.
+/// Only order-range ids are kept.
+#[test]
+fn classify_error_pending_orders_names_order_ids() {
+    let payload = DecodedError {
+        error_code: crate::messages::ORDER_CREATION_PENDING_CODE,
+        error_message: format!("Pending to create 3 orders: 55, 57, {}", crate::client::ids::REQUEST_ID_FLOOR),
+        ..Default::default()
+    };
+
+    match classify_error(payload.clone()) {
+        ErrorDisposition::NoticeAndOrders(notice, orders) => {
+            assert!(notice.is_system_message());
+            assert_eq!(orders, vec![OrderId::from(55), OrderId::from(57)]);
+        }
+        other => panic!("expected NoticeAndOrders, got {other:?}"),
+    }
+    // The disposition carries the order-update copy, not `order_update_notice`.
+    assert!(order_update_notice(&payload).is_none());
+}
+
+/// A 1104 without readable ids, or any other request-less notice, names no
+/// order and is not copied to the order-update stream.
+#[test]
+fn classify_error_unreadable_pending_orders_is_notice_only() {
+    for message in ["Pending to create 0 orders: ", "Ordres en attente de création"] {
+        let payload = DecodedError {
+            error_code: crate::messages::ORDER_CREATION_PENDING_CODE,
+            error_message: message.into(),
+            ..Default::default()
+        };
+        assert!(matches!(classify_error(payload.clone()), ErrorDisposition::NoticeOnly(_)), "{message:?}");
+        assert!(order_update_notice(&payload).is_none(), "{message:?}");
+    }
+}
+
+/// A request-less 2151 goes to the positions subscriptions (#1323). With a
+/// request id it routes like any warning; another request-less 21xx is
+/// notice-only.
+#[test]
+fn classify_error_positions_unavailable() {
+    use crate::messages::POSITIONS_UNAVAILABLE_CODE;
+
+    let request_less = DecodedError {
+        error_code: POSITIONS_UNAVAILABLE_CODE,
+        error_message: "Positions info is not available yet.".into(),
+        ..Default::default()
+    };
+    match classify_error(request_less.clone()) {
+        ErrorDisposition::NoticeAndPositions(notice) => assert_eq!(notice.code, POSITIONS_UNAVAILABLE_CODE),
+        other => panic!("expected NoticeAndPositions, got {other:?}"),
+    }
+
+    let routed = DecodedError {
+        request_id: crate::client::ids::REQUEST_ID_FLOOR,
+        ..request_less.clone()
+    };
+    assert!(matches!(classify_error(routed), ErrorDisposition::Route(_, RoutedItem::Notice(_))));
+
+    let other_warning = DecodedError {
+        error_code: 2150,
+        ..request_less
+    };
+    assert!(matches!(classify_error(other_warning), ErrorDisposition::NoticeOnly(_)));
+}
+
+#[test]
+fn listed_foreign_order_only_for_another_clients_open_order() {
+    use crate::testdata::builders::orders::{completed_order, open_order};
+    let open = proto_response(IncomingMessages::OpenOrder, open_order().order_id(500001).encode_proto());
+    let completed = proto_response(IncomingMessages::CompletedOrder, completed_order().order_id(500001).encode_proto());
+    let cases = [
+        ("another client's open order", &open, true, Some(500001)),
+        ("this client's open order", &open, false, None),
+        ("another client's completed order", &completed, true, None),
+    ];
+    for (name, message, foreign, expected) in cases {
+        assert_eq!(listed_foreign_order(message, foreign), expected, "{name}");
     }
 }

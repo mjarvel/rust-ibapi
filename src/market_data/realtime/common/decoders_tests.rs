@@ -1,15 +1,17 @@
 use super::*;
 use crate::common::test_utils::helpers::proto_response;
-use crate::common::test_utils::helpers::{assert_missing_field, assert_rejects_text_framing};
+use crate::common::test_utils::helpers::{assert_decimal_parse_error, assert_missing_field, assert_rejects_text_framing};
+use crate::contracts::SecurityType;
 use crate::market_data::realtime::{DepthOperation, DepthSide};
 use crate::messages::IncomingMessages;
 use crate::messages::ResponseMessage;
 use crate::server_versions;
 use crate::subscriptions::DecoderContext;
 use crate::testdata::builders::market_data::{
-    bid_ask_tick, depth_market_data_description, market_depth_response, mid_point_tick, mkt_depth_exchanges_response, realtime_bar_tick,
-    tick_generic, tick_price, tick_size, tick_string, trade_tick, BidAskTickResponse, MidPointTickResponse, RealTimeBarTickResponse,
-    TickGenericResponse, TickPriceResponse, TickSizeResponse, TickStringResponse, TradeTickResponse,
+    depth_market_data_description, market_depth_response, mkt_depth_exchanges_response, realtime_bar_tick, reroute_market_data, reroute_market_depth,
+    tick_bid_ask, tick_by_tick_bid_ask_response, tick_by_tick_last_response, tick_by_tick_midpoint_response, tick_generic, tick_last, tick_midpoint,
+    tick_price, tick_size, tick_string, RealTimeBarTickResponse, TickByTickResponse, TickGenericResponse, TickPriceResponse, TickSizeResponse,
+    TickStringResponse,
 };
 use crate::testdata::builders::ResponseProtoEncoder;
 use prost::Message;
@@ -36,9 +38,18 @@ mod realtime_bar_tests {
         assert_eq!(bar.high, 4029.00);
         assert_eq!(bar.low, 4028.25);
         assert_eq!(bar.close, 4028.50);
-        assert_eq!(bar.volume, 2.0);
-        assert_eq!(bar.wap, 4026.75);
-        assert_eq!(bar.count, 1);
+        assert_eq!(bar.volume, Some(2.0));
+        assert_eq!(bar.wap, Some(4026.75));
+        assert_eq!(bar.count, Some(1));
+    }
+
+    /// TWS omits volume and WAP on every non-TRADES bar and sends `count` as `-1` (live,
+    /// server 226). The value matrix is pinned on `decode_bar_trade_fields`.
+    #[test]
+    fn decode_realtime_bar_without_trade_data_is_none() {
+        let response = realtime_bar_tick().time(1678323335).count(-1);
+        let bar = decode_realtime_bar_proto(response.to_proto()).expect("decode failed");
+        assert_eq!((bar.volume, bar.wap, bar.count), (None, None, None));
     }
 
     #[test]
@@ -71,15 +82,13 @@ mod realtime_bar_tests {
 mod trade_tick_tests {
     use super::*;
 
-    fn fixture(tick_type: i32) -> TradeTickResponse {
-        trade_tick()
-            .tick_type(tick_type)
-            .time(1678740829)
-            .price(3895.25)
-            .size(7.0)
-            .attributes(false, true)
-            .exchange("NASDAQ")
-            .special_conditions("Regular")
+    fn fixture(tick_type: i32) -> TickByTickResponse {
+        tick_by_tick_last_response(
+            tick_last(1678740829, 3895.25, 7.0, "NASDAQ")
+                .unreported(true)
+                .special_conditions("Regular"),
+        )
+        .tick_type(tick_type)
     }
 
     #[test]
@@ -88,8 +97,8 @@ mod trade_tick_tests {
         assert_eq!(trade.time, OffsetDateTime::from_unix_timestamp(1678740829).unwrap());
         assert_eq!(trade.price, 3895.25);
         assert_eq!(trade.size, 7.0);
-        assert!(!trade.trade_attribute.past_limit);
-        assert!(trade.trade_attribute.unreported);
+        assert!(!trade.attributes.past_limit);
+        assert!(trade.attributes.unreported);
         assert_eq!(trade.exchange, "NASDAQ");
         assert_eq!(trade.special_conditions, "Regular");
     }
@@ -104,7 +113,16 @@ mod trade_tick_tests {
     fn decode_trade_tick_proto_invalid_type() {
         // tick_type 3 = BidAsk — wrong feed for the trade decoder.
         let err = decode_trade_tick_proto(fixture(3).to_proto()).expect_err("should reject bid/ask tick type");
-        assert!(err.to_string().contains("Unexpected tick_type"));
+        assert!(
+            matches!(
+                err,
+                Error::Parse {
+                    field: Some("tick_type"),
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
     }
 
     #[test]
@@ -112,7 +130,16 @@ mod trade_tick_tests {
         let mut msg = fixture(1).to_proto();
         msg.tick_type = None;
         let err = decode_trade_tick_proto(msg).expect_err("should reject absent tick type");
-        assert!(err.to_string().contains("Unexpected tick_type"));
+        assert!(
+            matches!(
+                err,
+                Error::Parse {
+                    field: Some("tick_type"),
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
     }
 
     #[test]
@@ -138,31 +165,32 @@ mod trade_tick_tests {
 mod bid_ask_tests {
     use super::*;
 
-    fn fixture(mask: u32) -> BidAskTickResponse {
-        bid_ask_tick()
-            .time(1678745793)
-            .quote(3895.50, 3896.00, 9.0, 11.0)
-            .attributes(mask & 0x1 != 0, mask & 0x2 != 0)
+    fn fixture(mask: u32) -> TickByTickResponse {
+        tick_by_tick_bid_ask_response(
+            tick_bid_ask(1678745793, 3895.50, 3896.00, 9.0, 11.0)
+                .bid_past_low(mask & 0x1 != 0)
+                .ask_past_high(mask & 0x2 != 0),
+        )
     }
 
     #[test]
     fn decode_bid_ask_proto_basic() {
         let bid_ask = decode_bid_ask_tick_proto(fixture(3).to_proto()).expect("decode failed");
         assert_eq!(bid_ask.time, OffsetDateTime::from_unix_timestamp(1678745793).unwrap());
-        assert_eq!(bid_ask.bid_price, 3895.50);
-        assert_eq!(bid_ask.ask_price, 3896.00);
-        assert_eq!(bid_ask.bid_size, 9.0);
-        assert_eq!(bid_ask.ask_size, 11.0);
-        assert!(bid_ask.bid_ask_attribute.bid_past_low);
-        assert!(bid_ask.bid_ask_attribute.ask_past_high);
+        assert_eq!(bid_ask.price_bid, 3895.50);
+        assert_eq!(bid_ask.price_ask, 3896.00);
+        assert_eq!(bid_ask.size_bid, 9.0);
+        assert_eq!(bid_ask.size_ask, 11.0);
+        assert!(bid_ask.attributes.bid_past_low);
+        assert!(bid_ask.attributes.ask_past_high);
     }
 
     #[test]
     fn decode_bid_ask_proto_attributes() {
         for (mask, expected_bid_past_low, expected_ask_past_high) in [(0, false, false), (1, true, false), (2, false, true), (3, true, true)] {
             let bid_ask = decode_bid_ask_tick_proto(fixture(mask).to_proto()).expect("decode failed");
-            assert_eq!(bid_ask.bid_ask_attribute.bid_past_low, expected_bid_past_low, "mask {mask}");
-            assert_eq!(bid_ask.bid_ask_attribute.ask_past_high, expected_ask_past_high, "mask {mask}");
+            assert_eq!(bid_ask.attributes.bid_past_low, expected_bid_past_low, "mask {mask}");
+            assert_eq!(bid_ask.attributes.ask_past_high, expected_ask_past_high, "mask {mask}");
         }
     }
 
@@ -175,22 +203,31 @@ mod bid_ask_tests {
             tick: None,
         };
         let err = decode_bid_ask_tick_proto(msg).expect_err("should reject last tick type");
-        assert!(err.to_string().contains("Unexpected tick_type"));
+        assert!(
+            matches!(
+                err,
+                Error::Parse {
+                    field: Some("tick_type"),
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
     }
 }
 
 mod mid_point_tests {
     use super::*;
 
-    fn fixture() -> MidPointTickResponse {
-        mid_point_tick().time(1678740829).mid_point(3895.375)
+    fn fixture() -> TickByTickResponse {
+        tick_by_tick_midpoint_response(tick_midpoint(1678740829, 3895.375))
     }
 
     #[test]
     fn decode_mid_point_tick_proto_works() {
         let mid = decode_mid_point_tick_proto(fixture().to_proto()).expect("decode failed");
         assert_eq!(mid.time, OffsetDateTime::from_unix_timestamp(1678740829).unwrap());
-        assert_eq!(mid.mid_point, 3895.375);
+        assert_eq!(mid.price, 3895.375);
     }
 
     #[test]
@@ -201,7 +238,16 @@ mod mid_point_tests {
             tick: None,
         };
         let err = decode_mid_point_tick_proto(msg).expect_err("should reject last tick type");
-        assert!(err.to_string().contains("Unexpected tick_type"));
+        assert!(
+            matches!(
+                err,
+                Error::Parse {
+                    field: Some("tick_type"),
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
     }
 }
 
@@ -349,11 +395,33 @@ mod market_depth_tests {
 
         let exchanges = decode_market_depth_exchanges_proto(p).expect("decode failed");
         assert_eq!(exchanges.len(), 2);
-        assert_eq!(exchanges[0].exchange_name, "ISLAND");
+        assert_eq!(exchanges[0].exchange, "ISLAND");
+        assert_eq!(exchanges[0].security_type, Some(SecurityType::Stock));
         assert_eq!(exchanges[0].listing_exchange, "NASDAQ");
         assert_eq!(exchanges[0].service_data_type, "DEEP2");
-        assert_eq!(exchanges[0].aggregated_group, Some("1".to_string()));
-        assert_eq!(exchanges[1].exchange_name, "NYSE");
+        assert_eq!(exchanges[0].aggregated_group, Some(1));
+        assert_eq!(exchanges[1].exchange, "NYSE");
+    }
+
+    #[test]
+    fn decode_market_depth_exchanges_proto_unmodeled_sec_type_is_unknown() {
+        let p = mkt_depth_exchanges_response()
+            .description(depth_market_data_description().exchange("ISLAND").sec_type("XYZ"))
+            .to_proto();
+
+        let exchanges = decode_market_depth_exchanges_proto(p).expect("decode failed");
+        assert_eq!(exchanges[0].security_type, Some(SecurityType::Unknown("XYZ".to_owned())));
+    }
+
+    #[test]
+    fn decode_market_depth_exchanges_proto_absent_fields_are_none() {
+        let p = mkt_depth_exchanges_response()
+            .description(depth_market_data_description().exchange("ISLAND"))
+            .to_proto();
+
+        let exchanges = decode_market_depth_exchanges_proto(p).expect("decode failed");
+        assert_eq!(exchanges[0].security_type, None);
+        assert_eq!(exchanges[0].aggregated_group, None);
     }
 }
 
@@ -497,7 +565,7 @@ mod tick_option_computation_tests {
             ..Default::default()
         };
         let result = decode_tick_option_computation_proto(proto_msg).expect("decode failed");
-        assert_eq!(result.field, TickType::Unknown(500));
+        assert_eq!(result.tick_type, TickType::Unknown(500));
     }
 
     #[test]
@@ -517,7 +585,7 @@ mod tick_option_computation_tests {
         };
 
         let result = decode_tick_option_computation_proto(proto_msg).expect("decode failed");
-        assert_eq!(result.field, TickType::ModelOption);
+        assert_eq!(result.tick_type, TickType::ModelOption);
         assert_eq!(result.tick_attribute, Some(1));
         assert_eq!(result.implied_volatility, Some(0.25));
         assert_eq!(result.delta, Some(0.5));
@@ -605,6 +673,44 @@ mod tick_request_parameters_tests {
         assert_eq!(result.bbo_exchange, "ISLAND");
         assert_eq!(result.snapshot_permissions, 2);
     }
+
+    /// Rows modeled on the live capture in `docs/wire-facts/market-data.md`: AAPL sent both
+    /// precisions, EUR.USD and ES neither.
+    #[test]
+    fn decode_tick_request_parameters_reads_precisions() {
+        let stock = crate::proto::TickReqParams {
+            last_price_precision: Some("0.000001".into()),
+            last_size_precision: Some("0.000001".into()),
+            ..Default::default()
+        };
+        let cases = [
+            ("stock", stock, [Some(0.000001), Some(0.000001)]),
+            ("absent", crate::proto::TickReqParams::default(), [None, None]),
+        ];
+        for (label, proto_msg, [last_price_precision, last_size_precision]) in cases {
+            let result = decode_tick_request_parameters_proto(proto_msg).expect("decode failed");
+            assert_eq!(result.last_price_precision, last_price_precision, "{label}");
+            assert_eq!(result.last_size_precision, last_size_precision, "{label}");
+        }
+    }
+
+    #[test]
+    fn decode_tick_request_parameters_rejects_malformed_precision() {
+        let malformed = || Some("abc".to_string());
+        let cases = [
+            crate::proto::TickReqParams {
+                last_price_precision: malformed(),
+                ..Default::default()
+            },
+            crate::proto::TickReqParams {
+                last_size_precision: malformed(),
+                ..Default::default()
+            },
+        ];
+        for proto_msg in cases {
+            assert_decimal_parse_error(decode_tick_request_parameters_proto(proto_msg), "abc");
+        }
+    }
 }
 
 mod market_data_type_tests {
@@ -685,6 +791,76 @@ mod market_data_type_tests {
     }
 }
 
+mod reroute_tests {
+    use super::*;
+    use crate::market_data::realtime::MarketDepths;
+    use crate::subscriptions::common::StreamDecoder;
+
+    #[test]
+    fn decode_reroute_market_data_proto_works() {
+        let reroute =
+            decode_reroute_market_data_proto(reroute_market_data().contract_id(265598).exchange("SMART").to_proto()).expect("decode failed");
+        assert_eq!(reroute.contract_id, 265598);
+        assert_eq!(reroute.exchange, "SMART");
+    }
+
+    #[test]
+    fn decode_reroute_market_depth_proto_works() {
+        let reroute =
+            decode_reroute_market_depth_proto(reroute_market_depth().contract_id(265598).exchange("ISLAND").to_proto()).expect("decode failed");
+        assert_eq!(reroute.contract_id, 265598);
+        assert_eq!(reroute.exchange, "ISLAND");
+    }
+
+    #[test]
+    fn decode_reroute_through_tick_types() {
+        let message = proto_response(
+            IncomingMessages::RerouteMktDataReq,
+            reroute_market_data().contract_id(265598).exchange("SMART").encode_proto(),
+        );
+        let context = DecoderContext::new(server_versions::PROTOBUF);
+
+        match TickTypes::decode(&context, &message).expect("proto decode failed") {
+            TickTypes::Reroute(reroute) => {
+                assert_eq!(reroute.contract_id, 265598);
+                assert_eq!(reroute.exchange, "SMART");
+            }
+            other => panic!("expected Reroute, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn decode_reroute_through_market_depths() {
+        let message = proto_response(
+            IncomingMessages::RerouteMktDepthReq,
+            reroute_market_depth().contract_id(265598).exchange("ISLAND").encode_proto(),
+        );
+        let context = DecoderContext::new(server_versions::PROTOBUF);
+
+        assert_eq!(
+            MarketDepths::decode(&context, &message).expect("proto decode failed"),
+            MarketDepths::Reroute(Reroute {
+                contract_id: 265598,
+                exchange: "ISLAND".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn decode_reroute_rejects_text_framing() {
+        assert_rejects_text_framing(
+            IncomingMessages::RerouteMktDataReq,
+            "91\09000\0265598\0SMART\0",
+            decode_reroute_market_data,
+        );
+        assert_rejects_text_framing(
+            IncomingMessages::RerouteMktDepthReq,
+            "92\09000\0265598\0ISLAND\0",
+            decode_reroute_market_depth,
+        );
+    }
+}
+
 // === decimal wire fields are routed through parse_optional_decimal (issue #716) ===
 //
 // The helper's own semantics are covered in `src/proto/decoders_tests.rs`; these
@@ -725,38 +901,6 @@ mod decimal_wire_tests {
         }
     }
 
-    fn trade_tick_proto(size: &str) -> crate::proto::TickByTickData {
-        crate::proto::TickByTickData {
-            req_id: Some(9000),
-            tick_type: Some(1),
-            tick: Some(crate::proto::tick_by_tick_data::Tick::HistoricalTickLast(
-                crate::proto::HistoricalTickLast {
-                    time: Some(1_678_890_000),
-                    price: Some(100.0),
-                    size: Some(size.into()),
-                    ..Default::default()
-                },
-            )),
-        }
-    }
-
-    fn bid_ask_tick_proto(size_bid: &str) -> crate::proto::TickByTickData {
-        crate::proto::TickByTickData {
-            req_id: Some(9000),
-            tick_type: Some(3),
-            tick: Some(crate::proto::tick_by_tick_data::Tick::HistoricalTickBidAsk(
-                crate::proto::HistoricalTickBidAsk {
-                    time: Some(1_678_890_000),
-                    price_bid: Some(100.0),
-                    price_ask: Some(101.0),
-                    size_bid: Some(size_bid.into()),
-                    size_ask: Some("200".into()),
-                    ..Default::default()
-                },
-            )),
-        }
-    }
-
     #[test]
     fn tick_size_rejects_malformed_size() {
         assert_decimal_parse_error(decode_tick_size_proto(tick_size_proto("abc")), "abc");
@@ -779,16 +923,6 @@ mod decimal_wire_tests {
     #[test]
     fn realtime_bar_rejects_malformed_volume() {
         assert_decimal_parse_error(decode_realtime_bar_proto(realtime_bar_proto("abc")), "abc");
-    }
-
-    #[test]
-    fn trade_tick_rejects_malformed_size() {
-        assert_decimal_parse_error(decode_trade_tick_proto(trade_tick_proto("abc")), "abc");
-    }
-
-    #[test]
-    fn bid_ask_tick_rejects_malformed_size() {
-        assert_decimal_parse_error(decode_bid_ask_tick_proto(bid_ask_tick_proto("abc")), "abc");
     }
 
     // --- behaviour change worth naming ---

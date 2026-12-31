@@ -36,7 +36,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Example 1: All Last trades (includes all trades)
     println!("=== All Last Trades ===");
-    let all_last_ticks = client.tick_by_tick(&contract, 0).all_last().await?;
+    let all_last_ticks = client.tick_by_tick(&contract).all_last().await?;
 
     let mut all_last_ticks = all_last_ticks.filter_data();
     let mut count = 0;
@@ -57,17 +57,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             trade.exchange,
             trade.special_conditions
         );
-        if trade.trade_attribute.past_limit {
+        if trade.attributes.past_limit {
             println!("  -> Past limit");
         }
-        if trade.trade_attribute.unreported {
+        if trade.attributes.unreported {
             println!("  -> Unreported");
         }
     }
 
     // Example 2: Bid/Ask quotes
     println!("\n=== Bid/Ask Quotes ===");
-    let bid_ask_ticks = client.tick_by_tick(&contract, 0).bid_ask(IgnoreSize::No).await?;
+    let bid_ask_ticks = client.tick_by_tick(&contract).bid_ask(IgnoreSize::No).await?;
 
     let mut bid_ask_ticks = bid_ask_ticks.filter_data();
     let mut count = 0;
@@ -83,22 +83,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .time
                 .format(format_description!("[hour]:[minute]:[second].[subsecond digits:3]"))
                 .unwrap(),
-            quote.bid_price,
-            quote.bid_size,
-            quote.ask_price,
-            quote.ask_size,
+            quote.price_bid,
+            quote.size_bid,
+            quote.price_ask,
+            quote.size_ask,
         );
-        if quote.bid_ask_attribute.bid_past_low {
+        if quote.attributes.bid_past_low {
             println!("  -> Bid past low");
         }
-        if quote.bid_ask_attribute.ask_past_high {
+        if quote.attributes.ask_past_high {
             println!("  -> Ask past high");
         }
     }
 
     // Example 3: Midpoint ticks
     println!("\n=== Midpoint Ticks ===");
-    let midpoint_ticks = client.tick_by_tick(&contract, 0).mid_point().await?;
+    let midpoint_ticks = client.tick_by_tick(&contract).mid_point().await?;
 
     let mut midpoint_ticks = midpoint_ticks.filter_data();
     let mut count = 0;
@@ -114,7 +114,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .time
                 .format(format_description!("[hour]:[minute]:[second].[subsecond digits:3]"))
                 .unwrap(),
-            midpoint.mid_point
+            midpoint.price
         );
     }
 

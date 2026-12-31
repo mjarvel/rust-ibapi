@@ -25,6 +25,7 @@ cargo run --no-default-features --features sync --example positions
 ### Market Data
 - `market_data` / `async_market_data` - Real-time quotes
 - `historical_data` / `async_historical_data` - Historical bars
+- `historical_ticks_between` / `async_historical_ticks_between` - Every historical tick in a range, or the latest N, paged
 - `tick_by_tick_*` - Tick-by-tick data streams
 - `stream_bars` / `async_realtime_bars` - 5-second bars
 
@@ -144,18 +145,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
 ### Contract Creation
 ```rust
-use ibapi::contracts::{Contract, ContractMonth, OptionRight};
+use ibapi::contracts::{Contract, ContractMonth, ExpirationDate, OptionRight};
 
 // Stock — `.build()` finalises the typestate builder
 let stock = Contract::stock("AAPL").build();
 
-// Future — `.expires_in(ContractMonth::new(...))` or `.front_month()`
+// Future — `.expires_in(ContractMonth::new(...))` or `.next_quarter()`
 let future = Contract::futures("ES")
-    .expires_in(ContractMonth::new(2023, 12))
+    .expires_in(ContractMonth::new(2023, 12)?)
     .build();
 
 // Option — the loose-typed constructor returns a Contract directly
-let option = Contract::option("AAPL", "20240119", 150.0, OptionRight::Call);
+let option = Contract::option("AAPL", ExpirationDate::new(2024, 1, 19)?, 150.0, OptionRight::Call);
 
 // Forex
 let forex = Contract::forex("EUR", "USD").build();

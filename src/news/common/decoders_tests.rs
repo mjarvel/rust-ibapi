@@ -49,21 +49,22 @@ fn decode_news_article_proto_works() {
 
 #[test]
 fn decode_news_article_proto_article_types() {
-    let decode = |article_type| {
-        decode_news_article_proto(crate::proto::NewsArticle {
+    let cases = [
+        ("text", Some(0), ArticleType::Text),
+        ("binary", Some(1), ArticleType::Binary),
+        ("absent is code 0", None, ArticleType::Text),
+        ("unmodeled code is kept, not an error", Some(2), ArticleType::Unknown(2)),
+    ];
+    for (label, article_type, expected) in cases {
+        let body = decode_news_article_proto(crate::proto::NewsArticle {
             req_id: Some(1),
             article_type,
-            article_text: None,
+            article_text: Some("body".into()),
         })
-    };
-
-    assert_eq!(decode(Some(1)).unwrap().article_type, ArticleType::Binary);
-    assert_eq!(decode(None).unwrap().article_type, ArticleType::Text, "absent is code 0");
-    let err = decode(Some(2)).unwrap_err();
-    assert!(
-        matches!(&err, Error::Parse(_, field, reason) if field == "article_type" && reason.contains('2')),
-        "{err:?}"
-    );
+        .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+        assert_eq!(body.article_type, expected, "{label}");
+        assert_eq!(body.article_text, "body", "{label}: body passed through");
+    }
 }
 
 #[test]
@@ -106,6 +107,14 @@ fn decode_historical_news_proto_unusable_time_is_none() {
         let result = decode_historical_news_proto(proto_msg).unwrap_or_else(|e| panic!("{label}: {e}"));
         assert_eq!(result.time, None, "{label}");
         assert_eq!(result.headline, "Market Update", "{label}: article still delivered");
+    }
+}
+
+#[test]
+fn decode_historical_news_end_proto_works() {
+    for (has_more, expected) in [(Some(true), true), (Some(false), false), (None, false)] {
+        let proto_msg = crate::proto::HistoricalNewsEnd { req_id: Some(1), has_more };
+        assert_eq!(decode_historical_news_end_proto(proto_msg), expected, "{has_more:?}");
     }
 }
 
@@ -167,8 +176,23 @@ fn decode_tick_news_proto_works() {
     assert_eq!(result.provider_code, "BZ");
     assert_eq!(result.article_id, "BZ$123");
     assert_eq!(result.headline, "Breaking news headline");
-    assert_eq!(result.extra_data, "TSLA:123");
+    assert_eq!(result.extra_data.as_deref(), Some("TSLA:123"));
     assert_eq!(result.time, Some(datetime!(2023-01-01 00:00:00 UTC)));
+}
+
+/// Absent or empty `extra_data` is `None`, as for every historical headline.
+#[test]
+fn decode_tick_news_proto_absent_or_empty_extra_data_is_none() {
+    for (label, extra_data) in [("absent", None), ("empty", Some(String::new()))] {
+        let proto_msg = crate::proto::TickNews {
+            headline: Some("Breaking news headline".into()),
+            extra_data,
+            ..Default::default()
+        };
+
+        let result = decode_tick_news_proto(proto_msg).unwrap_or_else(|e| panic!("{label}: {e}"));
+        assert_eq!(result.extra_data, None, "{label}");
+    }
 }
 
 /// Absent or out-of-range `timestamp` leaves the article undated instead of

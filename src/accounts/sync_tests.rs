@@ -1,8 +1,10 @@
 use super::{AccountSummarySnapshot, AccountSummarySnapshots, SnapshotBuilder, Subscription};
-use crate::accounts::types::{AccountGroup, AccountId, ContractId, ModelCode};
+use crate::accounts::common::test_tables::{OptionalFilters, OptionalModelCode};
+use crate::accounts::{AccountGroup, AccountId, ModelCode};
 use crate::accounts::{AccountSummaryTags, AccountUpdateMulti, LedgerOnly};
 use crate::client::ids::RequestId;
 use crate::common::test_utils::helpers::*;
+use crate::contracts::ContractId;
 use crate::messages::IncomingMessages;
 use crate::subscriptions::common::{DecoderContext, RoutedItem};
 use crate::testdata::builders::accounts::{
@@ -29,8 +31,12 @@ fn pnl() {
 
     let account = AccountId(TEST_ACCOUNT.to_string());
     let model_code = Some(ModelCode(TEST_MODEL_CODE.to_string()));
-    let _ = client.pnl(&account, model_code.as_ref()).expect("request pnl failed");
-    let _ = client.pnl(&account, None).expect("request pnl failed");
+    let _ = client
+        .pnl(&account)
+        .with_model_code(model_code.as_ref())
+        .subscribe()
+        .expect("request pnl failed");
+    let _ = client.pnl(&account).subscribe().expect("request pnl failed");
 
     assert_eq!(request_message_count(&message_bus), 4);
     assert_request(&message_bus, 0, &request_pnl().request_id(TEST_REQ_ID_FIRST));
@@ -46,8 +52,12 @@ fn pnl_single() {
     let account = AccountId(TEST_ACCOUNT.to_string());
     let contract_id = ContractId(TEST_CONTRACT_ID);
     let model_code = Some(ModelCode(TEST_MODEL_CODE.to_string()));
-    let _ = client.pnl_single(&account, contract_id, model_code.as_ref()).expect("request pnl failed");
-    let _ = client.pnl_single(&account, contract_id, None).expect("request pnl failed");
+    let _ = client
+        .pnl_single(&account, contract_id)
+        .with_model_code(model_code.as_ref())
+        .subscribe()
+        .expect("request pnl failed");
+    let _ = client.pnl_single(&account, contract_id).subscribe().expect("request pnl failed");
 
     assert_eq!(request_message_count(&message_bus), 4);
     assert_request(&message_bus, 0, &request_pnl_single().request_id(TEST_REQ_ID_FIRST));
@@ -77,8 +87,8 @@ fn positions() {
 
     let second_update = subscription.next_data();
     assert!(
-        matches!(second_update, Some(Ok(PositionUpdate::PositionEnd))),
-        "Expected PositionUpdate::PositionEnd, got {:?}",
+        matches!(second_update, Some(Ok(PositionUpdate::End))),
+        "Expected PositionUpdate::End, got {:?}",
         second_update
     );
 
@@ -104,7 +114,9 @@ fn positions_multi() {
     let model_code = Some(ModelCode("TARGET2024".to_string()));
 
     let subscription = client
-        .positions_multi(account.as_ref(), model_code.as_ref())
+        .positions_multi()
+        .with_filters(account.as_ref(), model_code.as_ref())
+        .subscribe()
         .expect("request positions_multi failed");
 
     let first_update = subscription.next_data();
@@ -115,8 +127,8 @@ fn positions_multi() {
 
     let second_update = subscription.next_data();
     assert!(
-        matches!(second_update, Some(Ok(PositionUpdateMulti::PositionEnd))),
-        "Expected PositionUpdateMulti::PositionEnd"
+        matches!(second_update, Some(Ok(PositionUpdateMulti::End))),
+        "Expected PositionUpdateMulti::End"
     );
 
     drop(subscription); // Trigger cancellation
@@ -143,10 +155,9 @@ fn account_summary_works() {
     ]));
     let client = Client::stubbed(message_bus.clone(), server_versions::SIZE_RULES);
 
-    let group = AccountGroup("All".to_string());
     let tags = &[AccountSummaryTags::ACCOUNT_TYPE];
 
-    let subscription = client.account_summary(&group, tags).expect("request account_summary failed");
+    let subscription = client.account_summary("All", tags).expect("request account_summary failed");
 
     let first_update = subscription.next_data();
     match first_update {
@@ -176,7 +187,7 @@ fn account_summary_works() {
             .group("All")
             .tags([AccountSummaryTags::ACCOUNT_TYPE]),
     );
-    assert_request(&message_bus, 1, &cancel_account_summary().request_id(TEST_REQ_ID_FIRST));
+    assert_request_bytes(&message_bus, 1, &cancel_account_summary().request_id(TEST_REQ_ID_FIRST).encode_request());
 }
 
 #[test]
@@ -302,14 +313,14 @@ fn family_codes_works() {
     assert_eq!(
         codes[0],
         FamilyCode {
-            account_id: "ACC1".to_string(),
+            account: "ACC1".to_string(),
             family_code: "FC1".to_string()
         }
     );
     assert_eq!(
         codes[1],
         FamilyCode {
-            account_id: "ACC2".to_string(),
+            account: "ACC2".to_string(),
             family_code: "FC2".to_string()
         }
     );
@@ -363,7 +374,9 @@ fn account_updates_multi() {
 
     let account = Some(AccountId(TEST_ACCOUNT.to_string()));
     let subscription = client
-        .account_updates_multi(account.as_ref(), None, LedgerOnly::No)
+        .account_updates_multi(LedgerOnly::No)
+        .with_filters(account.as_ref(), None)
+        .subscribe()
         .expect("request account updates multi failed");
 
     let expected_keys = &["CashBalance", "Currency", "StockMarketValue"];
@@ -407,8 +420,6 @@ fn account_summary_comprehensive() {
     let test_cases = account_summary_tag_test_cases();
 
     for test_case in test_cases {
-        let group = AccountGroup(test_case.group.clone());
-
         if test_case.expect_responses {
             let message_bus = Arc::new(MessageBusStub::with_ordered_responses(vec![
                 proto_response(IncomingMessages::AccountSummary, account_summary().encode_proto()),
@@ -417,7 +428,7 @@ fn account_summary_comprehensive() {
             let client = Client::stubbed(message_bus.clone(), server_versions::SIZE_RULES);
 
             let subscription = client
-                .account_summary(&group, &test_case.tags)
+                .account_summary(test_case.group.clone(), &test_case.tags)
                 .unwrap_or_else(|_| panic!("account_summary failed for {}", test_case.description));
 
             let first_update = subscription.next_data();
@@ -452,6 +463,7 @@ fn account_summary_comprehensive() {
         } else {
             // For tests that don't expect responses (like empty tags)
             let (client, _) = create_blocking_test_client();
+            let group = AccountGroup(test_case.group.clone());
             let result = client.account_summary(&group, &test_case.tags);
 
             if test_case.should_succeed {
@@ -476,7 +488,9 @@ fn pnl_comprehensive() {
     for test_case in &test_cases {
         let model_code = test_case.model_code.as_ref().map(|s| ModelCode(s.clone()));
         let sub = client
-            .pnl(&account, model_code.as_ref())
+            .pnl(&account)
+            .with_model_code(model_code.as_ref())
+            .subscribe()
             .unwrap_or_else(|_| panic!("PnL request failed for {}", test_case.description));
         subscriptions.push(sub);
     }
@@ -500,7 +514,8 @@ fn pnl_single_edge_cases() {
     // Create all subscriptions
     for test_case in &test_cases {
         let sub = client
-            .pnl_single(&account, test_case.contract_id, None)
+            .pnl_single(&account, test_case.contract_id)
+            .subscribe()
             .unwrap_or_else(|_| panic!("PnL single failed for {}", test_case.description));
         subscriptions.push(sub);
     }
@@ -530,7 +545,9 @@ fn positions_multi_parameter_combinations() {
         let model_code = test_case.model_code.as_ref().map(|s| ModelCode(s.clone()));
 
         let sub = client
-            .positions_multi(account.as_ref(), model_code.as_ref())
+            .positions_multi()
+            .with_filters(account.as_ref(), model_code.as_ref())
+            .subscribe()
             .unwrap_or_else(|_| panic!("positions_multi failed for {}", test_case.description));
         subscriptions.push(sub);
     }
@@ -556,7 +573,9 @@ fn subscription_lifecycle() {
                 let account_id = AccountId(account.clone());
                 let model = model_code.as_ref().map(|s| ModelCode(s.clone()));
                 let sub = client
-                    .pnl(&account_id, model.as_ref())
+                    .pnl(&account_id)
+                    .with_model_code(model.as_ref())
+                    .subscribe()
                     .unwrap_or_else(|_| panic!("PnL subscription failed for {}", test_case.description));
                 drop(sub);
             }
@@ -578,7 +597,9 @@ fn subscription_lifecycle() {
                 let account_id = account.as_ref().map(|s| AccountId(s.clone()));
                 let model = model_code.as_ref().map(|s| ModelCode(s.clone()));
                 let sub = client
-                    .positions_multi(account_id.as_ref(), model.as_ref())
+                    .positions_multi()
+                    .with_filters(account_id.as_ref(), model.as_ref())
+                    .subscribe()
                     .unwrap_or_else(|_| panic!("Positions Multi subscription failed for {}", test_case.description));
                 drop(sub);
             }
@@ -591,7 +612,9 @@ fn subscription_lifecycle() {
                 let contract = ContractId(*contract_id);
                 let model = model_code.as_ref().map(|s| ModelCode(s.clone()));
                 let sub = client
-                    .pnl_single(&account_id, contract, model.as_ref())
+                    .pnl_single(&account_id, contract)
+                    .with_model_code(model.as_ref())
+                    .subscribe()
                     .unwrap_or_else(|_| panic!("PnL Single subscription failed for {}", test_case.description));
                 drop(sub);
             }
@@ -700,7 +723,7 @@ fn user_info_works() {
 }
 
 #[test]
-fn request_fa() {
+fn fa_config() {
     use crate::accounts::FaDataType;
 
     let (client, message_bus) = create_blocking_test_client_with_ordered_proto_responses(vec![proto_response(
@@ -708,7 +731,7 @@ fn request_fa() {
         receive_fa().fa_data_type(1).xml("<groups/>").encode_proto(),
     )]);
 
-    let cfg = client.request_fa(FaDataType::Groups).expect("request_fa failed");
+    let cfg = client.fa_config(FaDataType::Groups).expect("fa_config failed");
     assert_eq!(cfg.fa_data_type, FaDataType::Groups);
     assert_eq!(cfg.xml, "<groups/>");
     assert_eq!(request_message_count(&message_bus), 1);
@@ -716,11 +739,11 @@ fn request_fa() {
 }
 
 #[test]
-fn request_fa_skips_another_datasets_frame() {
+fn fa_config_skips_another_datasets_frame() {
     use crate::accounts::FaDataType;
 
-    // A concurrent request_fa(AccountAliases) was answered first; every
-    // live request_fa receives that frame too.
+    // A concurrent fa_config(AccountAliases) was answered first; every
+    // live fa_config receives that frame too.
     let (client, message_bus) = create_blocking_test_client_with_ordered_proto_responses(vec![
         proto_response(
             IncomingMessages::ReceiveFA,
@@ -735,7 +758,7 @@ fn request_fa_skips_another_datasets_frame() {
         ),
     ]);
 
-    let cfg = client.request_fa(FaDataType::Groups).expect("request_fa failed");
+    let cfg = client.fa_config(FaDataType::Groups).expect("fa_config failed");
     assert_eq!(cfg.fa_data_type, FaDataType::Groups);
     assert_eq!(cfg.xml, "<groups/>");
     assert_eq!(request_message_count(&message_bus), 1);
@@ -926,7 +949,7 @@ fn client_account_summary_snapshots_sends_request_and_yields_snapshot_at_end() {
             .group("All")
             .tags([AccountSummaryTags::NET_LIQUIDATION]),
     );
-    assert_request(&message_bus, 1, &cancel_account_summary().request_id(TEST_REQ_ID_FIRST));
+    assert_request_bytes(&message_bus, 1, &cancel_account_summary().request_id(TEST_REQ_ID_FIRST).encode_request());
 }
 
 #[test]
@@ -949,5 +972,27 @@ fn account_summary_snapshots_cancel_sends_cancel_and_ends() {
 
     assert!(snapshots.next().is_none(), "iteration ends after cancel");
     assert_eq!(request_message_count(&message_bus), 2);
-    assert_request(&message_bus, 1, &cancel_account_summary().request_id(TEST_REQ_ID_FIRST));
+    assert_request_bytes(&message_bus, 1, &cancel_account_summary().request_id(TEST_REQ_ID_FIRST).encode_request());
+}
+
+/// A positions request answered only by a request-less 2151 (#1323): the
+/// `iter_data()` loop ends with `Err(Error::Notice)` instead of waiting forever.
+#[test]
+fn positions_unavailable_ends_iter_data() {
+    use crate::common::test_utils::helpers::error_envelope;
+    use crate::messages::POSITIONS_UNAVAILABLE_CODE;
+    use prost::Message;
+
+    let message_bus = Arc::new(MessageBusStub::with_ordered_responses(vec![proto_response(
+        IncomingMessages::Error,
+        error_envelope(Some(-1), Some(POSITIONS_UNAVAILABLE_CODE), "Positions info is not available yet.").encode_to_vec(),
+    )]));
+    let client = Client::stubbed(message_bus, server_versions::PROTOBUF_REST_MESSAGES_3);
+
+    let subscription = client.positions().expect("request positions failed");
+    let items: Vec<_> = subscription.iter_data().collect();
+    match items.as_slice() {
+        [Err(crate::Error::Notice(notice))] => assert_eq!(notice.code, POSITIONS_UNAVAILABLE_CODE),
+        other => panic!("expected one Err(Notice(2151)), got {other:?}"),
+    }
 }

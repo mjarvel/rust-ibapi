@@ -10,7 +10,8 @@ macro_rules! tick_types {
         /// These represent different types of market data that can be requested
         /// and received from Interactive Brokers. Each tick type corresponds to
         /// a specific piece of market information like bid, ask, last trade, volume, etc.
-        #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+        ///
+        /// Serde and utoipa use the wire code, a bare integer (`Unknown(7)` as `7`).
         #[derive(Debug, Clone, Copy, PartialEq)]
         pub enum TickType {
             $(
@@ -41,10 +42,21 @@ macro_rules! tick_types {
             }
         }
 
+        impl_wire_code!(@serde TickType);
+
         impl TickType {
             /// Looks up a tick type by its TWS API field name, as the reference client's
             /// `TickType.getField` spells it (`"bidSize"`, `"bidPrice"`, `"trades/min"`).
             /// Matching is exact and case-sensitive; `None` for any other name.
+            ///
+            /// # Examples
+            ///
+            /// ```
+            /// use ibapi::contracts::tick_types::TickType;
+            ///
+            /// assert_eq!(TickType::from_name("bidPrice"), Some(TickType::Bid));
+            /// assert_eq!(TickType::from_name("BidPrice"), None);
+            /// ```
             pub fn from_name(name: &str) -> Option<Self> {
                 match name {
                     $( $name => Some(Self::$variant), )*
@@ -54,6 +66,16 @@ macro_rules! tick_types {
 
             /// The TWS API field name of this tick type, the inverse of
             /// [`from_name`](Self::from_name). `None` for [`Unknown`](Self::Unknown).
+            ///
+            /// # Examples
+            ///
+            /// ```
+            /// use ibapi::contracts::tick_types::TickType;
+            ///
+            /// assert_eq!(TickType::Bid.name(), Some("bidPrice"));
+            /// assert_eq!(TickType::Bid.to_string(), "Bid");
+            /// assert_eq!(TickType::from(9999).name(), None);
+            /// ```
             pub fn name(&self) -> Option<&'static str> {
                 match self {
                     $( Self::$variant => Some($name), )*
@@ -128,9 +150,13 @@ tick_types! {
     OptionBidExch = 25, "OptionBidExchStr", "Option Bid Exchange";
     /// Exchange code from which the option ask quote originated.
     OptionAskExch = 26, "OptionAskExchStr", "Option Ask Exchange";
-    /// Current open interest for call options.
+    /// Current open interest for call options. On an option, only the tick for its right carries
+    /// its open interest: a put's arrives on [`OptionPutOpenInterest`](Self::OptionPutOpenInterest),
+    /// and this tick reads `0` (live: 2026-11-24; `docs/wire-facts/market-data.md#open-interest-ticks`).
     OptionCallOpenInterest = 27, "OptionCallOpenInterest", "Option Call Open Interest";
-    /// Current open interest for put options.
+    /// Current open interest for put options. On an option, only the tick for its right carries
+    /// its open interest: a call's arrives on [`OptionCallOpenInterest`](Self::OptionCallOpenInterest),
+    /// and this tick reads `0` (live: 2026-11-24; `docs/wire-facts/market-data.md#open-interest-ticks`).
     OptionPutOpenInterest = 28, "OptionPutOpenInterest", "Option Put Open Interest";
     /// Trading volume for call options.
     OptionCallVolume = 29, "OptionCallVolume", "Option Call Volume";
@@ -223,6 +249,10 @@ tick_types! {
     /// Delayed session low.
     DelayedLow = 73, "delayedLow", "Delayed Low";
     /// Delayed volume.
+    ///
+    /// Unreliable on US stocks: TWS sent negative values (MSFT `-235087060`) and positive ones
+    /// that disagree with the day's bar volume, with no transform that repairs them (live:
+    /// 2026-11-24, server 223; `docs/wire-facts/market-data.md#delayed-volume-is-negative-or-wrong-on-the-wire`).
     DelayedVolume = 74, "delayedVolume", "Delayed Volume";
     /// Delayed session close.
     DelayedClose = 75, "delayedClose", "Delayed Close";

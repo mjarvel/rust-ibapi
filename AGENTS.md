@@ -44,14 +44,19 @@ The async client is on by default; features are additive:
 - [**Extending the API**](docs/extending-api.md) - Adding new TWS API functionality
 - [**Wire Facts**](docs/wire-facts/README.md) - Live-verified TWS behavior: what the gateway sends, accepts and rejects
 - [**Blocked Issues**](docs/block-issues.md) - Work waiting on a gateway capture or paper-account setup
+- [**State Machines**](docs/state-machines.md) - Explicit machines for TWS behavior: states, events, transition tables with evidence
 
 ## Versioning and branches
 
-- **`main`** — 6.0 development (`6.0.0-dev`), the only maintained branch. 5.6.0 was the
-  last 5.x release from `main`. Breaking changes (consistent naming, idiomatic API, cleanup;
-  see the 6.0 milestone) land here, each with its section in `docs/migration-6.0.md`.
-  `docs/migration-5.0.md` is frozen.
-- **`v2-stable`** — frozen. Touch it only to backport a specific named bug on explicit request.
+- **`main`** — 6.x, the maintained release line. 6.0.0 shipped the breaking changes in
+  `docs/migration-6.0.md`; minors and patches follow from here, with no breaking changes
+  ([user docs sync](docs/rules/docs/user-docs-sync.md)). `docs/migration-6.0.md` and
+  `docs/migration-5.0.md` are frozen.
+- **`release/7.x`** — parking lot for breaking changes. A breaking PR targets it, never `main`.
+  Merge `main` into it to keep it current; nothing releases from it until 7.0 is opened.
+- **`release/5.x`** — the previous major: critical fixes only. Support covers the current and
+  previous major ([README](README.md#supported-versions)).
+- **`v2-stable`**, **`v1-stable`** — not maintained.
 
 All changes go through pull requests.
 
@@ -85,24 +90,42 @@ precedents.
   [domain module layout](docs/rules/style/domain-module-layout.md); porting a request or field
   from the C# client end to end is the `/add-tws-feature` skill
   ([`.claude/skills/add-tws-feature`](.claude/skills/add-tws-feature/SKILL.md))
+- **Adding a public parameter, return value or field that is an id** →
+  [id parameters](docs/rules/style/id-parameters.md): `impl Into<XId>` in, raw `i32` / `String` out
 - **Writing a public function that takes four or more parameters** →
   [param budget](docs/rules/style/param-budget.md) — clippy's `too_many_arguments` only fires
   at eight, so nothing gates this
+- **Naming a method or builder terminal that places an order** →
+  [place vs submit](docs/rules/style/place-vs-submit.md): `place*` returns the order's
+  `Subscription<PlaceOrder>`; `submit*` returns `()` or ids and leaves events to
+  `order_update_stream()`
 - **Exposing one or two items from an otherwise-private module** →
   [narrow re-exports](docs/rules/style/narrow-reexports.md)
 - **About to write a `macro_rules!`, or reviewing one** →
   [macros last resort](docs/rules/style/macros-last-resort.md)
+- **Returning an error for a bad input from a builder, constructor, `FromStr` or client method** →
+  [validation vs invalid argument](docs/rules/style/validation-vs-invalid-argument.md): a data
+  value that fails a check (a price, a date range) is a typed `ValidationError`; a wrong request
+  shape or setting is `InvalidArgument`
 - **Adding a named builder method that sets an enum, or adding a variant to such an enum** →
   [builder enum coverage](docs/rules/style/builder-enum-coverage.md) — exhaustiveness checking
   does not reach "one setter per variant"
+- **Adding a tracker, matcher or state machine a caller feeds, or a timer/retry policy, a PR
+  motivated by "every consumer writes this", or adding (or reviewing a PR that adds) a public
+  item** → [library scope](docs/rules/style/library-scope.md):
+  in only if it needs crate-private access, the crate uses it, or it states a wire fact with no
+  policy; otherwise a companion crate or the consumer. Triaging PRs against it: label
+  `scope:library` / `scope:borderline` / `scope:application`
 
 ### Testing
 
 - **Adding a `pub` / `pub(crate)` fn, or checking coverage before opening a PR** →
   [coverage floor](docs/rules/testing/coverage-floor.md); measuring or raising it is the `/coverage`
   skill ([`.claude/skills/coverage`](.claude/skills/coverage/SKILL.md))
-- **Reviewing a new test, or asserting on captured request bytes** →
-  [exercise production code](docs/rules/testing/exercise-production-code.md)
+- **Reviewing a new test, asserting on captured request bytes, or testing what the dispatcher
+  decides** (`order_status_stream`, `wait_for_fill`, anything in `OrderTaps`) →
+  [exercise production code](docs/rules/testing/exercise-production-code.md): `MessageBusStub`
+  skips the dispatcher, so a stub test there passes whatever the rule says
 - **Building a response test fixture** → [fixture builders](docs/rules/testing/fixture-builders.md)
 - **Writing a `#[cfg(test)] mod tests` block** → [sibling test files](docs/rules/testing/sibling-test-files.md)
 - **Asserting against a version-gated API** → [derive from constants](docs/rules/testing/derive-from-constants.md)
@@ -129,8 +152,15 @@ precedents.
 
 - **About to commit, open, or merge a PR** → [pre-PR checks](docs/rules/workflow/pre-pr-checks.md) —
   the integration crate builds are the one local-only gate; CI covers the rest. The full flow
-  through merge (stacked and fork PRs, CI quirks, merge strategy) is the `/ship` skill
-  ([`.claude/skills/ship`](.claude/skills/ship/SKILL.md))
+  through merge (stacked and fork PRs, CI quirks, merge strategy) is the `/land` skill
+  ([`.claude/skills/land`](.claude/skills/land/SKILL.md))
+- **Triaging an issue: is it real, does it belong in the library, what fix** → the
+  `/review-issue` skill ([`.claude/skills/review-issue`](.claude/skills/review-issue/SKILL.md)):
+  evidence, alternatives, labels reviewed and applied; drafts the issue comment, posts it on the owner's go-ahead
+- **Taking a reviewed issue to open PR** → the `/implement-issue` skill
+  ([`.claude/skills/implement-issue`](.claude/skills/implement-issue/SKILL.md)): from
+  `/review-issue`'s plan and the owner's chosen alternative, implement, gates, smoke test,
+  independent review, PR
 - **Reviewing a PR, or about to report a bug, motivation or precedent from reading code** →
   [review claims](docs/rules/workflow/review-claims.md): trace it to a production constructor
   or check it live first. Fixtures reach states production can't
@@ -159,6 +189,9 @@ precedents.
 - **Removing or renaming anything public** →
   [user docs sync](docs/rules/docs/user-docs-sync.md) — `README.md` and the next major's
   migration guide ship with the change; their fenced Rust snippets are compiled by nothing
+- **Adding a migration-guide section, or citing one from the CHANGELOG, another section or a
+  node** → [user docs sync](docs/rules/docs/user-docs-sync.md) — unnumbered, at the end of its
+  area, with a classed Contents row, cited by anchor link
 - **A multi-PR arc concludes** (floor reached, major version, sweep finished) →
   [end-of-arc sweep](docs/rules/docs/user-docs-sync.md#at-the-end-of-an-arc) — one docs-only PR
   over `AGENTS.md`, `docs/rules/`, `README.md` and `docs/`
@@ -195,7 +228,8 @@ is still true.
 - **Reading a node that calls its own failure mode silent, unenforced, or ungated** → that is a
   missing gate, not a documentation problem. Make the failure loud; then rewrite the node's
   claim rather than appending to it, and delete regression tests the gate made impossible.
-- **Touching `AGENTS.md` or `docs/rules/`** → `just rules-check` before the PR.
+- **Touching `AGENTS.md`, `docs/rules/`, `docs/wire-facts/` or `.claude/skills/`** →
+  `just rules-check` before the PR.
 
 ## Quick Commands
 
@@ -229,6 +263,9 @@ cargo build --examples --no-default-features --features sync
 cargo build --examples --all-features
 ```
 
+If a downstream user would notice the change, add its `CHANGELOG.md` bullet too
+([changelog entry](docs/rules/docs/changelog-entry.md)); no gate checks for it.
+
 Situational — run when the change touches the matching surface:
 
 ```bash
@@ -239,7 +276,7 @@ cargo build -p ibapi-integration-async --tests
 cargo clippy -p ibapi-integration-sync  --tests -- -D warnings
 cargo clippy -p ibapi-integration-async --tests -- -D warnings
 
-# AGENTS.md or docs/rules/ — validates the rule graph and its index
+# Rule graph, index and link check; scope in the tools/check-rules-graph.sh header
 just rules-check
 
 # Coverage report, nightly-only. See docs/rules/testing/coverage-floor.md.
@@ -274,4 +311,4 @@ IBAPI_RAW_CAPTURE_DIR=/tmp/tws-raw cargo run --example <example_name>
 - No "Generated with Claude Code" or similar attribution in commits or PRs
 - Messages describe the technical change and its purpose
 - Merge strategy follows what the branch holds; the table and the stacked-PR order are in the
-  `/ship` skill ([`.claude/skills/ship`](.claude/skills/ship/SKILL.md))
+  `/land` skill ([`.claude/skills/land`](.claude/skills/land/SKILL.md))

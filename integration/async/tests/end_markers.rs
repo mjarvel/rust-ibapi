@@ -18,14 +18,14 @@ use std::sync::Arc;
 
 use futures::stream::{select_all, Stream};
 use futures::StreamExt;
-use ibapi::accounts::types::{AccountGroup, AccountId};
+use ibapi::accounts::AccountId;
 use ibapi::accounts::{AccountSummaryResult, AccountSummaryTags, AccountUpdate, AccountUpdateMulti, LedgerOnly, PositionUpdate, PositionUpdateMulti};
 use ibapi::contracts::Contract;
-use ibapi::orders::{Action, Order, OrderStatusKind, PlaceOrder};
+use ibapi::orders::{Action, Order, OrderStatusKind, OrderType, PlaceOrder};
 use ibapi::subscriptions::SubscriptionItem;
 use ibapi::{Client, Error};
 use ibapi_integration_async::connect;
-use ibapi_test::{require_globex_open, yyyymmdd_from_now, ClientId};
+use ibapi_test::{require_globex_open, ClientId};
 use serial_test::serial;
 use tokio::time::{sleep, timeout, Duration, Instant};
 
@@ -48,6 +48,7 @@ where
         Ok(SubscriptionItem::Data(value)) if is_end(&value) => Kind::End,
         Ok(SubscriptionItem::Data(_)) => Kind::Row,
         Ok(SubscriptionItem::Notice(notice)) => Kind::Notice(notice.code),
+        Ok(SubscriptionItem::Gap(gap)) => Kind::Error(gap.to_string()),
         Err(e) => Kind::Error(e.to_string()),
     });
     // A closed stream is a finding too: it means the marker ended the subscription.
@@ -110,20 +111,20 @@ fn market_order(action: Action) -> Order {
     Order {
         action,
         total_quantity: 1.0,
-        order_type: "MKT".to_string(),
+        order_type: Some(OrderType::Market),
         ..Default::default()
     }
 }
 
 async fn front_month_es(client: &Client) -> Contract {
     let query = Contract::futures("ES").on_exchange("CME").any_month().build();
-    let details = client.contract_details(&query).await.expect("contract_details failed");
-    let cutoff = yyyymmdd_from_now(7);
+    let details = client.contract_details(&query).fetch().await.expect("contract_details failed");
+    let cutoff = time::OffsetDateTime::now_utc().date() + time::Duration::days(7);
     details
         .into_iter()
         .map(|d| d.contract)
-        .filter(|c| c.last_trade_date_or_contract_month > cutoff)
-        .min_by(|a, b| a.last_trade_date_or_contract_month.cmp(&b.last_trade_date_or_contract_month))
+        .filter(|c| c.last_trade_date.is_some_and(|d| d > cutoff))
+        .min_by_key(|c| c.last_trade_date)
         .expect("no ES listing beyond the cutoff")
 }
 
@@ -170,25 +171,31 @@ async fn end_markers_after_initial_dump() {
     let account = AccountId::from(accounts[0].as_str());
     eprintln!("account {account}, observing {}s, fill={fill}", observe.as_secs());
 
-    let group = AccountGroup("All".to_string());
     let summary = client
-        .account_summary(&group, AccountSummaryTags::ALL)
+        .account_summary("All", AccountSummaryTags::ALL)
         .await
         .expect("account_summary failed");
     let updates = client.account_updates(&account).await.expect("account_updates failed");
     let updates_multi = client
-        .account_updates_multi(Some(&account), None, LedgerOnly::Yes)
+        .account_updates_multi(LedgerOnly::Yes)
+        .account(&account)
+        .subscribe()
         .await
         .expect("account_updates_multi failed");
     let positions = client.positions().await.expect("positions failed");
-    let positions_multi = client.positions_multi(Some(&account), None).await.expect("positions_multi failed");
+    let positions_multi = client
+        .positions_multi()
+        .account(&account)
+        .subscribe()
+        .await
+        .expect("positions_multi failed");
 
     let mut merged = select_all(vec![
         events("account_summary", summary, |v| matches!(v, AccountSummaryResult::End)),
         events("account_updates", updates, |v| matches!(v, AccountUpdate::End)),
         events("account_updates_multi", updates_multi, |v| matches!(v, AccountUpdateMulti::End)),
-        events("positions", positions, |v| matches!(v, PositionUpdate::PositionEnd)),
-        events("positions_multi", positions_multi, |v| matches!(v, PositionUpdateMulti::PositionEnd)),
+        events("positions", positions, |v| matches!(v, PositionUpdate::End)),
+        events("positions_multi", positions_multi, |v| matches!(v, PositionUpdateMulti::End)),
     ]);
 
     let start = Instant::now();
@@ -250,8 +257,6 @@ async fn end_markers_after_initial_dump() {
 #[serial(account)]
 #[ignore = "diagnostic: see module docs"]
 async fn account_summary_end_markers_by_tag_set() {
-    let group = AccountGroup("All".to_string());
-
     let regular: Vec<&str> = AccountSummaryTags::ALL
         .iter()
         .copied()
@@ -268,7 +273,7 @@ async fn account_summary_end_markers_by_tag_set() {
         // connection, so a third request on one client got 322.
         let client_id = ClientId::get();
         let client = connect(&client_id).await;
-        let mut sub = client.account_summary(&group, tags).await.expect("account_summary failed");
+        let mut sub = client.account_summary("All", tags).await.expect("account_summary failed");
         // One line per run of rows from the same account, and one per end marker.
         let mut runs: Vec<String> = Vec::new();
         let mut current: Option<(String, usize)> = None;
@@ -291,6 +296,7 @@ async fn account_summary_end_markers_by_tag_set() {
                     runs.push("End".to_string());
                 }
                 Ok(SubscriptionItem::Notice(notice)) => runs.push(format!("notice {}", notice.code)),
+                Ok(SubscriptionItem::Gap(gap)) => runs.push(format!("gap {gap}")),
                 Err(e) => runs.push(format!("error {e}")),
             }
         }

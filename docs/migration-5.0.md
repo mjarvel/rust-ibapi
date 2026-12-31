@@ -13,8 +13,8 @@ semantics, requires the end frame and returns reset errors without replay. Both
 sync and async builders expose it; applications still supply timeout/cancellation
 policy around the async future. See the [README](../README.md#available-apis).
 
-`Client::cancel_order_untracked(order_id, manual_order_cancel_time)` uses the same
-encoder and ID check as `cancel_order` and returns a local write result without
+`Client::cancel_order_untracked(order_id, &OrderCancel)` uses the same
+encoder and checks as `cancel_order_with` and returns a local write result without
 creating an order channel. Use it with a previously installed `order_update_stream`
 to observe status/errors, preserving manual execution-download routing. Neither
 writing nor dropping an observer proves cancellation. Existing `cancel_order`

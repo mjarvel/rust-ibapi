@@ -13,7 +13,7 @@ use crate::messages::{encode_raw_length, IncomingMessages, OutgoingMessages};
 use crate::server_versions;
 use crate::stubs::MessageBusStub;
 use crate::transport::raw_capture::test_support;
-use crate::transport::sync::test_listener::spawn_handshake_listener;
+use crate::transport::sync::test_listener::{spawn_handshake_listener, spawn_handshake_listener_after, TurnAway};
 
 const SERVER_VERSION: i32 = server_versions::PROTOBUF_REST_MESSAGES_3;
 
@@ -35,11 +35,25 @@ fn accessors_round_trip() {
     let r2 = client.mint_request_id();
     assert!(r2 > r1, "request ids should increment");
 
-    client.raise_next_order_id(OrderId::from(9000));
+    client.id_manager().raise_order_id(OrderId::from(9000));
     let o1 = client.next_order_id();
     let o2 = client.next_order_id();
     assert_eq!(o1, 9000);
     assert_eq!(o2, 9001);
+}
+
+#[test]
+fn reading_next_order_id_preserves_the_last_partition_id() {
+    let client = stubbed_client();
+    let last_id = crate::client::ids::REQUEST_ID_FLOOR - 1;
+    client.id_manager().raise_order_id_from_server(last_id - 1);
+
+    assert_eq!(client.peek_next_order_id(), last_id - 1);
+    assert_eq!(client.peek_next_order_id(), last_id - 1);
+    client.id_manager().raise_order_id_from_server(last_id);
+    assert_eq!(client.peek_next_order_id(), last_id);
+    assert_eq!(client.next_order_id(), last_id);
+    assert_eq!(client.peek_next_order_id(), last_id + 1);
 }
 
 #[test]
@@ -110,18 +124,37 @@ fn connect_handshakes_against_real_socket() {
     assert_eq!(client.next_order_id(), 9000);
 }
 
+/// The builder's `connector` reaches the handshake over the caller's stream,
+/// with no `address`. Twin of the async test of the same name.
+#[test]
+fn connector_handshakes_over_caller_stream() {
+    let (addr, _h) = spawn_handshake_listener(default_handshake_frames());
+
+    let client = Client::builder()
+        .connector(move || std::net::TcpStream::connect(addr))
+        .client_id(100)
+        .connect()
+        .expect("connect over connector");
+
+    assert_eq!(client.server_version(), SERVER_VERSION);
+    assert_eq!(client.handshake_managed_accounts(), [TEST_ACCOUNT]);
+}
+
 /// `IBAPI_RAW_CAPTURE_DIR` has to reach the production socket, not just the
 /// frame-reading free function, and what it writes has to be the wire bytes
 /// with their length prefixes intact. That prefix is the field
 /// `MessageRecorder` discards and the one a framing desync corrupts — see
 /// #891.
 ///
-/// Serial: `temp_env` mutates the process environment, so a parallel test that
-/// opened a connection would write into this directory too.
+/// Serial against the other `#[serial]` env-var tests only: `temp_env` mutates the
+/// process environment, so a non-serial test that connects meanwhile still writes
+/// its own segment into this directory, and the assertion looks for this one's.
 #[test]
 #[serial]
 fn raw_capture_env_var_records_framed_wire_bytes() {
-    let frames = default_handshake_frames();
+    // A next valid id no other test's listener sends, so the segment found below is this
+    // connection's rather than one a concurrent test's client wrote.
+    let frames = handshake_frames(SERVER_VERSION, "EST", TEST_ORDER_ID_SEED + 137);
     let (addr, _h) = spawn_handshake_listener(frames.clone());
     let dir = tempfile::TempDir::new().unwrap();
 
@@ -129,18 +162,18 @@ fn raw_capture_env_var_records_framed_wire_bytes() {
         let client = Client::connect(&addr.to_string(), 100).expect("Client::connect");
         assert_eq!(client.server_version(), SERVER_VERSION);
 
-        let capture = test_support::frames(dir.path());
-        // The handshake response is the first thing off the socket, prefix and
-        // all. Anything after it races the dispatcher, so this asserts a prefix
-        // of the capture rather than the whole of it.
+        // The env var is process-wide, so a client another test connects meanwhile can add its own
+        // segment; look for this connection's, the one carrying its distinct next valid id. The handshake response is the first thing off the
+        // socket, prefix and all. Anything after it races the dispatcher, so this asserts a prefix
+        // of the segment rather than the whole of it.
+        let segments = test_support::segment_frames(dir.path());
+        let handshake = encode_raw_length(&frames[0]);
         assert!(
-            capture.starts_with(&encode_raw_length(&frames[0])),
-            "capture must begin with the framed handshake response, got {:?}",
-            &capture[..capture.len().min(32)]
-        );
-        assert!(
-            capture.windows(frames[1].len()).any(|window| window == frames[1]),
-            "capture must contain the next-valid-id frame"
+            segments
+                .iter()
+                .any(|capture| capture.starts_with(&handshake) && capture.windows(frames[1].len()).any(|window| window == frames[1])),
+            "a segment must begin with the framed handshake response and contain the next-valid-id frame, got {:?}",
+            segments.iter().map(|s| &s[..s.len().min(32)]).collect::<Vec<_>>()
         );
     });
 }
@@ -210,7 +243,8 @@ fn builder_connect_with_notice_stream_captures_handshake_notice() {
 
     let n = notices
         .next_timeout(std::time::Duration::from_secs(2))
-        .expect("timed out waiting for handshake notice");
+        .expect("timed out waiting for handshake notice")
+        .expect_notice();
     assert_eq!(n.code, 2104);
 }
 
@@ -225,8 +259,183 @@ fn server_version_follows_reconnect_handshake() {
         ..Default::default()
     };
 
-    client.handshake_state().refresh(&metadata);
+    client.server_assigned().refresh(&metadata);
 
     assert_eq!(client.server_version(), server_versions::CONDITIONS_INCLUDE_OVERNIGHT);
     assert_eq!(client.decoder_context().server_version, server_versions::CONDITIONS_INCLUDE_OVERNIGHT);
+}
+
+/// A notice read from the notice stream is already applied to `link_state`.
+#[test]
+fn link_state_includes_the_notice_in_hand() {
+    use crate::common::test_utils::helpers::error_frame;
+    use crate::connection::sync::Connection;
+    use crate::notices::TwsLink;
+    use crate::notices::{ConnectivityStatus, DataFarm, DataFarmKind};
+    use crate::transport::sync::{MemoryStream, TcpMessageBus};
+
+    let stream = MemoryStream::default();
+    let connection = Connection::stubbed(stream.clone(), 28);
+    connection.set_server_version_for_test(server_versions::PROTOBUF_REST_MESSAGES_3);
+    let bus = Arc::new(TcpMessageBus::new(connection));
+    bus.process_messages().unwrap();
+    let client = Client::stubbed(bus, server_versions::PROTOBUF_REST_MESSAGES_3);
+    let notices = client.notice_stream();
+
+    let before = client.link_state().tws;
+    stream.push_inbound(error_frame(-1, 2105, "HMDS data farm connection is broken:ushmds"));
+    stream.push_inbound(error_frame(-1, 1100, "Connectivity between IBKR and Trader Workstation has been lost."));
+    let mut on_notice = Vec::new();
+    for _ in 0..2 {
+        let notice = notices.next_timeout(std::time::Duration::from_secs(5)).expect("a notice");
+        on_notice.push((notice.expect_notice().code, client.link_state()));
+    }
+    client.disconnect();
+
+    let ushmds_broken = vec![DataFarm {
+        kind: DataFarmKind::HistoricalData,
+        status: ConnectivityStatus::Broken,
+        name: Some("ushmds".to_string()),
+    }];
+    assert!(matches!(before, TwsLink::Unknown { .. }), "{before:?}");
+    assert_eq!(on_notice[0].0, 2105);
+    assert_eq!(on_notice[0].1.farms, ushmds_broken);
+    assert_eq!(on_notice[1].0, 1100);
+    assert!(matches!(on_notice[1].1.tws, TwsLink::Lost { .. }), "{:?}", on_notice[1].1.tws);
+    assert_eq!(on_notice[1].1.farms, ushmds_broken);
+    assert_eq!((on_notice[1].1.epoch, on_notice[1].1.data_losses, on_notice[1].1.session), (0, 0, 0));
+}
+
+/// A session that connects during an outage gets 2110 instead of 1100, then the
+/// same 1102 as older sessions at the restore.
+#[test]
+fn link_state_reads_2110_as_link_lost() {
+    use crate::common::test_utils::helpers::error_frame;
+    use crate::connection::sync::Connection;
+    use crate::notices::TwsLink;
+    use crate::transport::sync::{MemoryStream, TcpMessageBus};
+
+    let stream = MemoryStream::default();
+    let connection = Connection::stubbed(stream.clone(), 28);
+    connection.set_server_version_for_test(server_versions::PROTOBUF_REST_MESSAGES_3);
+    let bus = Arc::new(TcpMessageBus::new(connection));
+    bus.process_messages().unwrap();
+    let client = Client::stubbed(bus, server_versions::PROTOBUF_REST_MESSAGES_3);
+    let notices = client.notice_stream();
+
+    let mut on_notice = Vec::new();
+    for (code, message) in [
+        (
+            2110,
+            "Connectivity between Trader Workstation and server is broken. It will be restored automatically.",
+        ),
+        (
+            1102,
+            "Connectivity between IBKR and Trader Workstation has been restored - data maintained. All data farms are connected: usfarm.",
+        ),
+    ] {
+        stream.push_inbound(error_frame(-1, code, message));
+        let notice = notices.next_timeout(std::time::Duration::from_secs(5)).expect("a notice");
+        on_notice.push((notice.expect_notice().code, client.link_state()));
+    }
+    client.disconnect();
+
+    assert_eq!(on_notice.iter().map(|(code, _)| *code).collect::<Vec<_>>(), [2110, 1102]);
+    assert!(
+        matches!(on_notice[0].1.tws, TwsLink::Lost { .. }),
+        "on the 2110: {:?}",
+        on_notice[0].1.tws
+    );
+    assert_eq!(on_notice[1].1.tws, TwsLink::Up);
+    assert_eq!((on_notice[1].1.epoch, on_notice[1].1.data_losses, on_notice[1].1.session), (1, 0, 0));
+}
+
+/// The reset a restarting TWS gives reaches the retry policy as an error it
+/// retries; the retry loop itself is tested in `connection`.
+#[test]
+fn connect_meets_a_reset_handshake_as_a_startup_refusal() {
+    use crate::connection::common::ConnectRetry;
+
+    let (addr, _h) = spawn_handshake_listener_after(&[TurnAway::Reset], default_handshake_frames());
+    let error = Client::connect(&addr.to_string(), 100).expect_err("the reset fails the connect");
+
+    let shown = format!("{error:?}");
+    let delay = ConnectRetry::new(std::time::Duration::from_secs(10)).delay(error, std::time::Duration::ZERO);
+    assert_eq!(delay.ok(), Some(std::time::Duration::from_secs(1)), "{shown}");
+}
+
+/// A paper TWS that will not take the session yet sends notice 10141 in the
+/// handshake: the connect fails with `PaperDisclaimerNotAccepted`, not the
+/// reset after it.
+#[test]
+fn connect_fails_with_paper_disclaimer_not_accepted() {
+    let (addr, _h) = spawn_handshake_listener_after(&[TurnAway::Disclaimer], default_handshake_frames());
+    let result = Client::connect(&addr.to_string(), 100);
+
+    assert!(matches!(result, Err(Error::PaperDisclaimerNotAccepted)), "{:?}", result.err());
+}
+
+/// A reset, then notice 10141, then a handshake: both turn-aways are retried
+/// and the third attempt connects.
+#[test]
+fn connect_retry_for_retries_a_reset_and_notice_10141() {
+    let (addr, _h) = spawn_handshake_listener_after(&[TurnAway::Reset, TurnAway::Disclaimer], default_handshake_frames());
+    let client = Client::builder()
+        .address(addr.to_string())
+        .client_id(100)
+        .connect_retry_for(std::time::Duration::from_secs(2))
+        .connect()
+        .expect("the third attempt connects");
+
+    assert_eq!(client.next_order_id(), TEST_ORDER_ID_SEED);
+}
+
+/// A handshake TWS closes, as for a host it does not trust, is not retried:
+/// the listener would serve a second connection.
+#[test]
+fn connect_retry_for_leaves_a_closed_handshake() {
+    let (addr, _h) = spawn_handshake_listener_after(&[TurnAway::Close], default_handshake_frames());
+    let result = Client::builder()
+        .address(addr.to_string())
+        .client_id(100)
+        .connect_retry_for(std::time::Duration::from_secs(10))
+        .connect();
+
+    assert!(matches!(result, Err(Error::ConnectionRejected(_))), "{:?}", result.err());
+}
+
+/// An error TWS gives once the handshake is through is not retried: the
+/// next valid order id check still fails the connect at once.
+#[test]
+fn connect_retry_for_leaves_other_errors() {
+    let mut frames = default_handshake_frames();
+    frames[1] = next_valid_id_frame(crate::client::ids::REQUEST_ID_FLOOR);
+    let (addr, _h) = spawn_handshake_listener(frames);
+
+    let result = Client::builder()
+        .address(addr.to_string())
+        .client_id(100)
+        .connect_retry_for(std::time::Duration::from_secs(10))
+        .connect();
+
+    match result {
+        Err(Error::ConnectionRejected(message)) => assert!(message.contains("next valid order id"), "{message}"),
+        Err(other) => panic!("expected ConnectionRejected, got {other:?}"),
+        Ok(_) => panic!("connect accepted a next valid order id in the request range"),
+    }
+}
+
+#[test]
+fn connect_retry_for_rejects_a_zero_budget() {
+    let result = Client::builder()
+        .address("127.0.0.1:4002")
+        .client_id(100)
+        .connect_retry_for(std::time::Duration::ZERO)
+        .connect();
+
+    assert!(
+        matches!(&result, Err(Error::InvalidArgument(message)) if message.contains("connect_retry_for")),
+        "{:?}",
+        result.err()
+    );
 }

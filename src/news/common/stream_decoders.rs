@@ -3,7 +3,7 @@ use crate::market_data::realtime;
 use crate::messages::{IncomingMessages, OutgoingMessages, ResponseMessage};
 use crate::news::common::decoders;
 use crate::news::common::encoders;
-use crate::news::{NewsArticle, NewsBulletin};
+use crate::news::{HistoricalNewsFrame, NewsBulletin, NewsHeadline};
 use crate::subscriptions::{DecoderContext, StreamDecoder};
 use crate::Error;
 
@@ -17,12 +17,12 @@ impl StreamDecoder<NewsBulletin> for NewsBulletin {
         }
     }
 
-    fn cancel_message(_server_version: i32, _request_id: Option<i32>, _context: Option<&DecoderContext>) -> Result<Vec<u8>, Error> {
-        encoders::encode_cancel_news_bulletin()
+    fn cancel_message(_server_version: i32, _request_id: Option<i32>, _context: Option<&DecoderContext>) -> Result<Option<Vec<u8>>, Error> {
+        encoders::encode_cancel_news_bulletin().map(Some)
     }
 }
 
-impl StreamDecoder<NewsArticle> for NewsArticle {
+impl StreamDecoder<NewsHeadline> for NewsHeadline {
     const RESPONSE_MESSAGE_IDS: &'static [IncomingMessages] = &[
         IncomingMessages::HistoricalNews,
         IncomingMessages::HistoricalNewsEnd,
@@ -30,21 +30,39 @@ impl StreamDecoder<NewsArticle> for NewsArticle {
     ];
     const END_MESSAGES: &'static [IncomingMessages] = &[IncomingMessages::HistoricalNewsEnd];
 
-    fn decode(_context: &DecoderContext, message: &ResponseMessage) -> Result<NewsArticle, Error> {
+    fn decode(_context: &DecoderContext, message: &ResponseMessage) -> Result<NewsHeadline, Error> {
         match message.message_type() {
             IncomingMessages::HistoricalNews => decoders::decode_historical_news(message),
-            IncomingMessages::HistoricalNewsEnd => Err(Error::EndOfStream),
             IncomingMessages::TickNews => decoders::decode_tick_news(message),
             _ => Err(Error::unexpected_response(message)),
         }
     }
 
-    fn cancel_message(_server_version: i32, request_id: Option<i32>, context: Option<&DecoderContext>) -> Result<Vec<u8>, Error> {
+    fn cancel_message(_server_version: i32, request_id: Option<i32>, context: Option<&DecoderContext>) -> Result<Option<Vec<u8>>, Error> {
         if context.and_then(|ctx| ctx.request_type) == Some(OutgoingMessages::RequestMarketData) {
             let request_id = error_helpers::require_request_id_for(request_id, "cancel market data subscription")?;
-            realtime::common::encode_cancel_market_data(request_id)
+            realtime::common::encode_cancel_market_data(request_id).map(Some)
         } else {
-            Err(Error::NotImplemented)
+            Ok(None)
         }
     }
+}
+
+impl StreamDecoder<HistoricalNewsFrame> for HistoricalNewsFrame {
+    const RESPONSE_MESSAGE_IDS: &'static [IncomingMessages] = &[IncomingMessages::HistoricalNews, IncomingMessages::HistoricalNewsEnd];
+
+    fn decode(_context: &DecoderContext, message: &ResponseMessage) -> Result<Self, Error> {
+        match message.message_type() {
+            IncomingMessages::HistoricalNews => Ok(Self::Headline(decoders::decode_historical_news(message)?)),
+            IncomingMessages::HistoricalNewsEnd => Ok(Self::End {
+                has_more: decoders::decode_historical_news_end(message)?,
+            }),
+            _ => Err(Error::unexpected_response(message)),
+        }
+    }
+
+    // No cancel: TWS has no cancel for `reqHistoricalNews`, so `cancel_message`
+    // keeps its `Ok(None)` default, and the hooks that only decide
+    // whether drop sends one (`is_snapshot_end`, `rejection_ends_request`)
+    // are left at theirs.
 }

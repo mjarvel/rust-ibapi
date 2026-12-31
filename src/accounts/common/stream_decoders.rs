@@ -4,7 +4,7 @@
 //! between sync and async versions, avoiding code duplication.
 
 use crate::accounts::*;
-use crate::messages::{IncomingMessages, Notice, ResponseMessage, REQUEST_VALIDATION_CODE};
+use crate::messages::{IncomingMessages, Notice, ResponseMessage, POSITIONS_UNAVAILABLE_CODE, REQUEST_VALIDATION_CODE};
 use crate::subscriptions::{DecoderContext, StreamDecoder};
 use crate::Error;
 
@@ -26,9 +26,9 @@ impl StreamDecoder<AccountSummaryResult> for AccountSummaryResult {
         matches!(self, AccountSummaryResult::End)
     }
 
-    fn cancel_message(_server_version: i32, request_id: Option<i32>, _context: Option<&DecoderContext>) -> Result<Vec<u8>, Error> {
+    fn cancel_message(_server_version: i32, request_id: Option<i32>, _context: Option<&DecoderContext>) -> Result<Option<Vec<u8>>, Error> {
         let request_id = error_helpers::require_request_id(request_id)?;
-        encoders::encode_cancel_account_summary(request_id)
+        encoders::encode_cancel_account_summary(request_id).map(Some)
     }
 }
 
@@ -42,13 +42,13 @@ impl StreamDecoder<PnL> for PnL {
         }
     }
 
-    fn cancel_message(_server_version: i32, request_id: Option<i32>, _context: Option<&DecoderContext>) -> Result<Vec<u8>, Error> {
+    fn cancel_message(_server_version: i32, request_id: Option<i32>, _context: Option<&DecoderContext>) -> Result<Option<Vec<u8>>, Error> {
         let request_id = error_helpers::require_request_id(request_id)?;
-        encoders::encode_cancel_pnl(request_id)
+        encoders::encode_cancel_pnl(request_id).map(Some)
     }
 
     /// Live: after 321 TWS answers the cancel with 10185 (not subscribed).
-    fn rejection_ends_request(notice: &Notice) -> bool {
+    fn rejection_ends_request(notice: &Notice, _context: &DecoderContext) -> bool {
         notice.code == REQUEST_VALIDATION_CODE
     }
 }
@@ -63,13 +63,13 @@ impl StreamDecoder<PnLSingle> for PnLSingle {
         }
     }
 
-    fn cancel_message(_server_version: i32, request_id: Option<i32>, _context: Option<&DecoderContext>) -> Result<Vec<u8>, Error> {
+    fn cancel_message(_server_version: i32, request_id: Option<i32>, _context: Option<&DecoderContext>) -> Result<Option<Vec<u8>>, Error> {
         let request_id = error_helpers::require_request_id(request_id)?;
-        encoders::encode_cancel_pnl_single(request_id)
+        encoders::encode_cancel_pnl_single(request_id).map(Some)
     }
 
     /// Live: after 321 TWS answers the cancel with 10186 (not subscribed).
-    fn rejection_ends_request(notice: &Notice) -> bool {
+    fn rejection_ends_request(notice: &Notice, _context: &DecoderContext) -> bool {
         notice.code == REQUEST_VALIDATION_CODE
     }
 }
@@ -80,17 +80,24 @@ impl StreamDecoder<PositionUpdate> for PositionUpdate {
     fn decode(_context: &DecoderContext, message: &ResponseMessage) -> Result<Self, Error> {
         match message.message_type() {
             IncomingMessages::Position => Ok(PositionUpdate::Position(decoders::decode_position(message)?)),
-            IncomingMessages::PositionEnd => Ok(PositionUpdate::PositionEnd),
+            IncomingMessages::PositionEnd => Ok(PositionUpdate::End),
             _ => Err(Error::unexpected_response(message)),
         }
     }
 
     fn is_batch_end(&self) -> bool {
-        matches!(self, PositionUpdate::PositionEnd)
+        matches!(self, PositionUpdate::End)
     }
 
-    fn cancel_message(_server_version: i32, _request_id: Option<i32>, _context: Option<&DecoderContext>) -> Result<Vec<u8>, Error> {
-        encoders::encode_cancel_positions()
+    /// Live, paper TWS 223: a request sent after a 1100 drew 2151 and then
+    /// nothing, also after the restore. A request opened before the outage
+    /// kept streaming, so only one still waiting for `PositionEnd` ends.
+    fn notice_fails_initial_batch(notice: &Notice) -> bool {
+        notice.code == POSITIONS_UNAVAILABLE_CODE
+    }
+
+    fn cancel_message(_server_version: i32, _request_id: Option<i32>, _context: Option<&DecoderContext>) -> Result<Option<Vec<u8>>, Error> {
+        encoders::encode_cancel_positions().map(Some)
     }
 }
 
@@ -100,18 +107,18 @@ impl StreamDecoder<PositionUpdateMulti> for PositionUpdateMulti {
     fn decode(_context: &DecoderContext, message: &ResponseMessage) -> Result<Self, Error> {
         match message.message_type() {
             IncomingMessages::PositionMulti => Ok(PositionUpdateMulti::Position(decoders::decode_position_multi(message)?)),
-            IncomingMessages::PositionMultiEnd => Ok(PositionUpdateMulti::PositionEnd),
+            IncomingMessages::PositionMultiEnd => Ok(PositionUpdateMulti::End),
             _ => Err(Error::unexpected_response(message)),
         }
     }
 
     fn is_batch_end(&self) -> bool {
-        matches!(self, PositionUpdateMulti::PositionEnd)
+        matches!(self, PositionUpdateMulti::End)
     }
 
-    fn cancel_message(_server_version: i32, request_id: Option<i32>, _context: Option<&DecoderContext>) -> Result<Vec<u8>, Error> {
+    fn cancel_message(_server_version: i32, request_id: Option<i32>, _context: Option<&DecoderContext>) -> Result<Option<Vec<u8>>, Error> {
         let request_id = error_helpers::require_request_id(request_id)?;
-        encoders::encode_cancel_positions_multi(request_id)
+        encoders::encode_cancel_positions_multi(request_id).map(Some)
     }
 }
 
@@ -131,8 +138,8 @@ impl StreamDecoder<AccountUpdate> for AccountUpdate {
         matches!(self, AccountUpdate::End)
     }
 
-    fn cancel_message(_server_version: i32, _request_id: Option<i32>, _context: Option<&DecoderContext>) -> Result<Vec<u8>, Error> {
-        encoders::encode_cancel_account_updates()
+    fn cancel_message(_server_version: i32, _request_id: Option<i32>, context: Option<&DecoderContext>) -> Result<Option<Vec<u8>>, Error> {
+        encoders::encode_cancel_account_updates(context.and_then(|context| context.account.as_ref())).map(Some)
     }
 }
 
@@ -151,9 +158,9 @@ impl StreamDecoder<AccountUpdateMulti> for AccountUpdateMulti {
         matches!(self, AccountUpdateMulti::End)
     }
 
-    fn cancel_message(_server_version: i32, request_id: Option<i32>, _context: Option<&DecoderContext>) -> Result<Vec<u8>, Error> {
+    fn cancel_message(_server_version: i32, request_id: Option<i32>, _context: Option<&DecoderContext>) -> Result<Option<Vec<u8>>, Error> {
         let request_id = error_helpers::require_request_id_for(request_id, "encode cancel account updates multi")?;
-        encoders::encode_cancel_account_updates_multi(request_id)
+        encoders::encode_cancel_account_updates_multi(request_id).map(Some)
     }
 }
 

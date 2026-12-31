@@ -2,13 +2,14 @@ use std::time::Instant;
 
 use futures::StreamExt;
 use ibapi::contracts::Contract;
+use ibapi::notices::{CancelReply, NoticeCategory};
 use ibapi::orders::{
-    Action, BracketOrderIds, CancelOrder, ExecutionFilter, Order, OrderId, OrderOutcome, OrderStatusKind, OrderUpdate, Orders, PlaceOrder,
+    Action, ApiOnly, BracketOrderIds, CancelOrder, ExecutionFilter, Order, OrderOutcome, OrderStatusKind, OrderType, OrderUpdate, Orders, PlaceOrder,
 };
 use ibapi::subscriptions::{Subscription, SubscriptionItem};
-use ibapi::{Client, Error, NoticeCategory};
+use ibapi::{Client, Error};
 use ibapi_integration_async::client_builder;
-use ibapi_test::{require_globex_open, yyyymmdd_from_now, ClientId};
+use ibapi_test::{require_globex_open, ClientId};
 use serial_test::serial;
 use tokio::time::{timeout, Duration};
 
@@ -22,7 +23,7 @@ fn limit_order(action: Action, quantity: f64, price: f64) -> Order {
     Order {
         action,
         total_quantity: quantity,
-        order_type: "LMT".to_string(),
+        order_type: Some(OrderType::Limit),
         limit_price: Some(price),
         ..Default::default()
     }
@@ -43,7 +44,7 @@ async fn place_bracket_order(client: &Client, contract: &Contract) -> BracketOrd
     ids
 }
 
-async fn place_and_cleanup(client: &Client, contract: &Contract) -> OrderId {
+async fn place_and_cleanup(client: &Client, contract: &Contract) -> i32 {
     let order_id = client
         .order(contract)
         .buy(1)
@@ -51,8 +52,8 @@ async fn place_and_cleanup(client: &Client, contract: &Contract) -> OrderId {
         .submit()
         .await
         .expect("placing order after cancel should succeed");
-    assert!(order_id.0 > 0, "new order id should be positive");
-    let _ = client.cancel_order(order_id, "").await.expect("cleanup cancel failed");
+    assert!(order_id > 0, "new order id should be positive");
+    let _ = client.cancel_order(order_id).await.expect("cleanup cancel failed");
     order_id
 }
 
@@ -88,7 +89,7 @@ async fn all_open_orders() {
 async fn completed_orders() {
     let (client, _client_id) = connect().await;
 
-    let mut subscription = client.completed_orders(false).await.expect("completed_orders failed");
+    let mut subscription = client.completed_orders(ApiOnly::No).await.expect("completed_orders failed");
     let _item = tokio::time::timeout(tokio::time::Duration::from_secs(5), subscription.next()).await;
 }
 
@@ -97,7 +98,7 @@ async fn completed_orders() {
 async fn completed_orders_api_only() {
     let (client, _client_id) = connect().await;
 
-    let mut subscription = client.completed_orders(true).await.expect("completed_orders api_only failed");
+    let mut subscription = client.completed_orders(ApiOnly::Yes).await.expect("completed_orders api_only failed");
     let _item = tokio::time::timeout(tokio::time::Duration::from_secs(5), subscription.next()).await;
 }
 
@@ -116,7 +117,7 @@ async fn place_limit_buy() {
     assert!(item.is_ok(), "order status timed out");
     assert!(item.unwrap().is_some(), "expected order status update");
 
-    let _ = client.cancel_order(order_id, "").await.expect("cancel_order failed");
+    let _ = client.cancel_order(order_id).await.expect("cancel_order failed");
 }
 
 /// An order with a live `place_order` subscription still answers this
@@ -156,11 +157,11 @@ async fn open_orders_include_order_with_live_subscription() {
             .unwrap_or_else(|e| panic!("{name} did not end: {e}"));
         let found = rows
             .iter()
-            .any(|row| matches!(row, Orders::OrderData(data) if data.order_id == order_id && data.order.client_id == client.client_id()));
+            .any(|row| matches!(row, Orders::OpenOrder(data) if data.order.order_id == order_id && data.order.client_id == client.client_id()));
         assert!(found, "{name} is missing order {order_id}: {rows:?}");
     }
 
-    let _ = client.cancel_order(order_id, "").await.expect("cancel_order failed");
+    let _ = client.cancel_order(order_id).await.expect("cancel_order failed");
 }
 
 #[tokio::test]
@@ -178,7 +179,7 @@ async fn place_limit_sell() {
     assert!(item.is_ok(), "order status timed out");
     assert!(item.unwrap().is_some(), "expected order status update");
 
-    let _ = client.cancel_order(order_id, "").await.expect("cancel_order failed");
+    let _ = client.cancel_order(order_id).await.expect("cancel_order failed");
 }
 
 #[tokio::test]
@@ -194,7 +195,7 @@ async fn cancel_order_succeeds() {
 
     tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
 
-    let mut cancel_sub = client.cancel_order(order_id, "").await.expect("cancel_order failed");
+    let mut cancel_sub = client.cancel_order(order_id).await.expect("cancel_order failed");
     let _item = tokio::time::timeout(tokio::time::Duration::from_secs(10), cancel_sub.next()).await;
 }
 
@@ -221,10 +222,10 @@ async fn order_builder_limit() {
         .await
         .expect("order builder submit failed");
 
-    assert!(order_id.0 > 0, "order id should be positive");
+    assert!(order_id > 0, "order id should be positive");
 
     // Cancel the placed order
-    let _ = client.cancel_order(order_id, "").await.expect("cancel_order failed");
+    let _ = client.cancel_order(order_id).await.expect("cancel_order failed");
 }
 
 // Regression test for https://github.com/wboayue/rust-ibapi/issues/426
@@ -235,7 +236,7 @@ async fn cancel_bracket_order() {
     let contract = Contract::stock("AAPL").build();
     let ids = place_bracket_order(&client, &contract).await;
 
-    let mut cancel_sub = client.cancel_order(ids.parent, "").await.expect("cancel_order failed");
+    let mut cancel_sub = client.cancel_order(ids.parent).await.expect("cancel_order failed");
 
     // TWS may push the parent's current working status (Submitted / PendingCancel)
     // before the terminal Cancelled confirmation, so drain status updates until
@@ -252,6 +253,7 @@ async fn cancel_bracket_order() {
                     }
                     // ignore transitional statuses (Submitted, PreSubmitted, PendingCancel, ...)
                 }
+                SubscriptionItem::Gap(gap) => panic!("unexpected gap: {gap}"),
                 SubscriptionItem::Notice(n) => {
                     // Only a cancellation confirmation (code 202) counts; an unrelated
                     // warning could otherwise mask a failed cancel.
@@ -275,7 +277,7 @@ async fn cancel_bracket_order_then_place_new_order() {
     let contract = Contract::stock("AAPL").build();
     let ids = place_bracket_order(&client, &contract).await;
 
-    let _cancel_sub = client.cancel_order(ids.parent, "").await.expect("cancel_order failed");
+    let _cancel_sub = client.cancel_order(ids.parent).await.expect("cancel_order failed");
     tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
 
     place_and_cleanup(&client, &contract).await;
@@ -311,13 +313,12 @@ async fn place_pegged_to_benchmark() {
 
     let contract = Contract::stock("AAPL").build();
 
-    let details = client.contract_details(&contract).await.expect("contract_details failed");
+    let details = client.contract_details(&contract).fetch().await.expect("contract_details failed");
     let reference_id = details[0].contract.contract_id;
 
     let order = Order::builder()
         .buy(1)
-        .pegged_to_benchmark(1.0)
-        .reference_contract(reference_id, "ISLAND")
+        .pegged_to_benchmark(1.0, reference_id, "ISLAND")
         .pegged_change_amount(0.01)
         .reference_change_amount(0.01)
         .stock_reference_price(1.0)
@@ -335,6 +336,7 @@ async fn place_pegged_to_benchmark() {
                 acknowledged = true;
                 break;
             }
+            Ok(SubscriptionItem::Gap(gap)) => panic!("unexpected gap: {gap}"),
             Ok(SubscriptionItem::Notice(notice)) => {
                 if notice.message.contains("rejected") {
                     panic!("TWS rejected pegged-to-benchmark order: {}", notice.message);
@@ -353,14 +355,14 @@ async fn place_pegged_to_benchmark() {
     }
     assert!(acknowledged, "no acknowledgement from TWS within timeout");
 
-    let _ = client.cancel_order(order_id, "").await;
+    let _ = client.cancel_order(order_id).await;
 }
 
 fn market_order(action: Action, quantity: f64) -> Order {
     Order {
         action,
         total_quantity: quantity,
-        order_type: "MKT".to_string(),
+        order_type: Some(OrderType::Market),
         ..Default::default()
     }
 }
@@ -369,13 +371,13 @@ fn market_order(action: Action, quantity: f64) -> Order {
 /// still more than a week out, so a test never trades into expiry.
 async fn front_month_es(client: &Client) -> Contract {
     let query = Contract::futures("ES").on_exchange("CME").any_month().build();
-    let details = client.contract_details(&query).await.expect("contract_details failed");
-    let cutoff = yyyymmdd_from_now(7);
+    let details = client.contract_details(&query).fetch().await.expect("contract_details failed");
+    let cutoff = time::OffsetDateTime::now_utc().date() + time::Duration::days(7);
     details
         .into_iter()
         .map(|d| d.contract)
-        .filter(|c| c.last_trade_date_or_contract_month > cutoff)
-        .min_by(|a, b| a.last_trade_date_or_contract_month.cmp(&b.last_trade_date_or_contract_month))
+        .filter(|c| c.last_trade_date.is_some_and(|d| d > cutoff))
+        .min_by_key(|c| c.last_trade_date)
         .expect("no ES listing beyond the cutoff")
 }
 
@@ -474,16 +476,16 @@ async fn preset_attached_orders_accepted() {
         .await
         .expect("preset attached orders submit failed");
     let (stop_loss, profit_taker) = (ids.stop_loss.expect("stop-loss id"), ids.profit_taker.expect("profit-taker id"));
-    let children = [stop_loss.0, profit_taker.0];
+    let children = [stop_loss, profit_taker];
 
     let outcome = timeout(Duration::from_secs(15), async {
         while let Some(item) = updates.next().await {
             match item.expect("order update stream error") {
-                SubscriptionItem::Data(OrderUpdate::OpenOrder(o)) if children.contains(&o.order_id) => {
-                    assert_eq!(o.order.parent_id, ids.parent.0, "child should point at the parent");
+                SubscriptionItem::Data(OrderUpdate::OpenOrder(o)) if children.contains(&o.order.order_id) => {
+                    assert_eq!(o.order.parent_id, ids.parent, "child should point at the parent");
                     return "attached";
                 }
-                SubscriptionItem::Notice(n) if n.request_id == Some(ids.parent.0) => match n.code {
+                SubscriptionItem::Notice(n) if n.request_id == Some(ids.parent) => match n.code {
                     10355 => return "no preset",
                     320 => panic!("TWS could not read the attached-orders request: {n:?}"),
                     _ => {}
@@ -497,12 +499,12 @@ async fn preset_attached_orders_accepted() {
     .expect("no attach outcome within 15s");
     println!("preset attached orders: {outcome}");
 
-    let _ = client.cancel_order(ids.parent, "").await;
+    let _ = client.cancel_order(ids.parent).await;
 }
 
 /// A `channel_capacity` of 1 sizes market data only: an unread order update
 /// stream still keeps every frame of several placed-then-cancelled orders,
-/// with no lag notice (#896). Before the order-class floor, the burst evicted
+/// with no lag gap (#896). Before the order-class floor, the burst evicted
 /// all but the newest frame.
 #[tokio::test]
 #[serial(orders)]
@@ -516,10 +518,10 @@ async fn order_update_stream_keeps_frames_under_small_channel_capacity() {
     let mut order_ids = Vec::new();
     for _ in 0..3 {
         let order_id = client.order(&contract).buy(1).limit(1.0).submit().await.expect("submit failed");
-        order_ids.push(order_id.0);
+        order_ids.push(order_id);
     }
     for &order_id in &order_ids {
-        let _ = client.cancel_order(order_id, "").await.expect("cancel failed");
+        let _ = client.cancel_order(order_id).await.expect("cancel failed");
     }
     tokio::time::sleep(Duration::from_secs(3)).await;
 
@@ -527,7 +529,7 @@ async fn order_update_stream_keeps_frames_under_small_channel_capacity() {
     let outcome = timeout(Duration::from_secs(15), async {
         while let Some(item) = updates.next().await {
             match item.expect("order update stream error") {
-                SubscriptionItem::Notice(n) if n.code == ibapi::SUBSCRIPTION_LAG_CODE => panic!("order update stream lagged: {n:?}"),
+                SubscriptionItem::Gap(gap) => panic!("order update stream gap: {gap}"),
                 SubscriptionItem::Data(OrderUpdate::OrderStatus(s)) if order_ids.contains(&s.order_id) && s.status.is_terminal() => {
                     if !cancelled.contains(&s.order_id) {
                         cancelled.push(s.order_id);
@@ -557,11 +559,11 @@ async fn wait_for_fill_times_out_then_ends_after_cancel() {
     let order_id = client.order(&contract).buy(1).limit(1.0).submit().await.expect("submit failed");
 
     let working = client.wait_for_fill(order_id, Duration::from_secs(3)).await;
-    let _cancellation = client.cancel_order(order_id, "").await.expect("cancel_order failed");
+    let _cancellation = client.cancel_order(order_id).await.expect("cancel_order failed");
     let ended = client.wait_for_fill(order_id, Duration::from_secs(10)).await;
 
     match working.expect("first wait failed") {
-        OrderOutcome::TimedOut(Some(status)) => assert_eq!(status.order_id, order_id.0),
+        OrderOutcome::TimedOut(Some(status)) => assert_eq!(status.order_id, order_id),
         other => panic!("a far limit should time out still working: {other:?}"),
     }
     match ended.expect("second wait failed") {
@@ -586,7 +588,7 @@ async fn wait_for_fill_reports_rejection_without_status() {
 
     let outcome = client.wait_for_fill(order_id, Duration::from_secs(10)).await;
     if !matches!(outcome, Ok(OrderOutcome::Rejected(_))) {
-        let _ = client.cancel_order(order_id, "").await;
+        let _ = client.cancel_order(order_id).await;
     }
     match outcome.expect("wait failed") {
         OrderOutcome::Rejected(notice) => assert_eq!(notice.code, 110, "{notice}"),
@@ -609,7 +611,7 @@ async fn wait_for_fill_reports_es_market_fill() {
     if matches!(outcome, Ok(OrderOutcome::Filled(_))) {
         flatten(&client, &contract).await;
     } else {
-        let _ = client.cancel_order(order_id, "").await;
+        let _ = client.cancel_order(order_id).await;
     }
     match outcome.expect("wait failed") {
         OrderOutcome::Filled(status) => {
@@ -618,4 +620,88 @@ async fn wait_for_fill_reports_es_market_fill() {
         }
         other => panic!("market order should fill: {other:?}"),
     }
+}
+
+// A held order (`transmit` false) gets no frame and no list row, outlives its
+// connection, and its cancel discards it
+// (docs/wire-facts/orders.md#held-orders-listings-cancel-sequence-other-clients-release).
+// A listing sent within 100 ms of the placement can draw a status-only
+// `ApiPending`, so the first listing waits. The frame and listing assertions
+// follow the cancels, so a wrong answer leaves no order held. A failed listing
+// or reconnect before the first cancel still does.
+#[tokio::test]
+#[serial(orders)]
+async fn held_order_survives_reconnect_and_cancel_discards_it() {
+    let client_id = ClientId::get();
+    let client = ibapi_integration_async::connect(&client_id).await;
+    let contract = Contract::stock("AAPL").build();
+    let order_id = client.next_order_id();
+    let mut order = limit_order(Action::Buy, 1.0, 1.0);
+    order.transmit = false;
+
+    let mut placed = client.place_order(order_id, &contract, &order).await.expect("place_order failed");
+    let frame = timeout(Duration::from_secs(3), placed.next()).await;
+    let listed = open_order_ids(&client).await;
+    drop(placed);
+    client.disconnect().await;
+    // The gap the reconnect was observed with.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+
+    let client = ibapi_integration_async::connect(&client_id).await;
+    let listed_again = open_order_ids(&client).await;
+    let first = cancel_replies(&client, order_id).await;
+    // The listing also reads past the 161 that follows the 202.
+    let listed_after = open_order_ids(&client).await;
+    let second = cancel_replies(&client, order_id).await;
+
+    assert!(frame.is_err(), "a held order got a frame: {frame:?}");
+    for ids in [listed, listed_again, listed_after] {
+        assert!(!ids.contains(&order_id), "held order {order_id} is listed: {ids:?}");
+    }
+    match first.as_slice() {
+        [Ok(SubscriptionItem::Data(CancelOrder::OrderStatus(status))), Ok(SubscriptionItem::Notice(notice))] => {
+            assert_eq!(status.order_id, order_id);
+            assert_eq!(status.status, OrderStatusKind::Cancelled);
+            assert_ne!(status.perm_id, 0);
+            assert_eq!(notice.cancel_reply(), Some(CancelReply::Cancelled { discarded: true }), "{notice}");
+        }
+        other => panic!("expected Cancelled then 202: {other:?}"),
+    }
+    match second.as_slice() {
+        [Err(Error::Notice(notice))] => assert_eq!(
+            notice.cancel_reply(),
+            Some(CancelReply::InState {
+                state: Some(OrderStatusKind::Cancelled)
+            }),
+            "{notice}"
+        ),
+        other => panic!("expected 10148 state Cancelled: {other:?}"),
+    }
+}
+
+/// The order ids `open_orders` names, in open-order rows or statuses.
+async fn open_order_ids(client: &Client) -> Vec<i32> {
+    client
+        .open_orders()
+        .await
+        .expect("open_orders failed")
+        .collect_to_end_within(Duration::from_secs(10))
+        .await
+        .expect("open_orders did not end")
+        .into_iter()
+        .map(|row| match row {
+            Orders::OpenOrder(data) => data.order.order_id,
+            Orders::OrderStatus(status) => status.order_id,
+        })
+        .collect()
+}
+
+/// Everything a cancel's subscription yields until it ends.
+async fn cancel_replies(client: &Client, order_id: i32) -> Vec<Result<SubscriptionItem<CancelOrder>, Error>> {
+    let mut subscription = client.cancel_order(order_id).await.expect("cancel_order failed");
+    let mut items = Vec::new();
+    while let Some(item) = timeout(Duration::from_secs(10), subscription.next()).await.expect("cancel did not end") {
+        items.push(item);
+    }
+    items
 }

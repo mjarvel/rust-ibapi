@@ -58,11 +58,11 @@ fn optional_prices_and_trade_fields_preserve_present_values_and_unset_markers() 
 fn invalid_decimal_missing_date_and_invalid_date_are_visible_errors() {
     let mut raw = bar_proto();
     raw.historical_data_bars[0].volume = Some("broken".into());
-    assert!(matches!(decode(raw), Err(Error::Parse(_, _, _))));
+    assert!(matches!(decode(raw), Err(Error::Parse { .. })));
     for date in [None, Some("".into()), Some("20261301".into()), Some("wrong".into())] {
         let mut raw = bar_proto();
         raw.historical_data_bars[0].date = date;
-        assert!(matches!(decode(raw), Err(Error::Parse(_, _, _))));
+        assert!(matches!(decode(raw), Err(Error::Parse { .. })));
     }
 }
 

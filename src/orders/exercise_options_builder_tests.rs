@@ -8,7 +8,12 @@ use crate::testdata::builders::orders::exercise_options_request;
 use crate::testdata::builders::RequestEncoder;
 
 fn contract() -> Contract {
-    Contract::option("AAPL", "20251219", 150.0, OptionRight::Call)
+    Contract::option(
+        "AAPL",
+        crate::contracts::ExpirationDate::new(2025, 12, 19).unwrap(),
+        150.0,
+        OptionRight::Call,
+    )
 }
 
 /// Builder over a unit client: `encode` never touches the client.
@@ -32,6 +37,11 @@ fn setters_map_to_the_request() {
         ),
         ("account", builder(&contract).exercise(1).account("DU123"), base.clone().account("DU123")),
         (
+            "account from AccountId",
+            builder(&contract).exercise(1).account(AccountId::from("DU123")),
+            base.clone().account("DU123"),
+        ),
+        (
             "override",
             builder(&contract).exercise(1).override_natural_action(),
             base.clone().override_(true),
@@ -40,6 +50,16 @@ fn setters_map_to_the_request() {
             "manual_order_time",
             builder(&contract).exercise(1).manual_order_time(datetime!(2025-12-19 9:30 -5)),
             with_time,
+        ),
+        (
+            "customer_account",
+            builder(&contract).exercise(1).customer_account("a1b2c"),
+            base.clone().customer_account("a1b2c"),
+        ),
+        (
+            "professional_customer",
+            builder(&contract).exercise(1).professional_customer(),
+            base.clone().professional_customer(true),
         ),
         (
             "last action wins",
@@ -59,7 +79,6 @@ fn setters_map_to_the_request() {
 fn rejects_before_allocating_an_order_id() {
     let contract = contract();
     let cases = [
-        (builder(&contract), ValidationError::MissingRequiredField("exercise or lapse")),
         (builder(&contract).exercise(0), ValidationError::InvalidQuantity(0.0)),
         (builder(&contract).lapse(-1), ValidationError::InvalidQuantity(-1.0)),
     ];

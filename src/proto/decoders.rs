@@ -1,7 +1,7 @@
 use crate::contracts::{
-    ComboLeg, ComboLegOpenClose, Contract, Currency, DeltaNeutralContract, Exchange, LegAction, SecurityIdType, SecurityType, Symbol, TagValue,
+    ComboLeg, ComboLegOpenClose, Contract, Currency, DeltaNeutralContract, Exchange, Expiry, LegAction, SecurityIdType, Symbol, TagValue,
 };
-use crate::orders::SoftDollarTier;
+use crate::orders::{ShortSaleSlot, SoftDollarTier};
 use crate::proto;
 use crate::Error;
 
@@ -77,7 +77,7 @@ pub(crate) fn parse_optional_decimal(opt: Option<&str>) -> Result<Option<f64>, E
     }
     let value = text
         .parse::<f64>()
-        .map_err(|e| Error::parse_field(text, format!("invalid decimal wire value: {e}")))?;
+        .map_err(|e| Error::invalid_value(text, format!("invalid decimal wire value: {e}")))?;
     // Spelling-independent half of the unset check: catches every rendering of
     // the f64::MAX sentinel ("1.7976931348623157E308", "…e308", "…E+308") and
     // absorbs inf/NaN, which f64::from_str accepts but no size can be.
@@ -93,20 +93,20 @@ pub(crate) fn parse_optional_decimal(opt: Option<&str>) -> Result<Option<f64>, E
 /// Where `0` would fabricate a plausible value and live capture shows the field
 /// is always sent, use [`required_decimal`] instead.
 /// `0.0` is what those fields produced for an absent or empty wire value before
-/// [`parse_optional_decimal`] existed, so this preserves that behaviour while
+/// [`parse_optional_decimal`] existed, so this preserves that behavior while
 /// still erroring on malformed input.
 ///
-/// **Transitional.** The fields whose absent value was most clearly reachable and
-/// meaningful — the historical tick and histogram sizes, and
-/// `ContractDetails::{min_size, size_increment, suggested_size_increment}` — are
-/// already `Option<f64>` and use [`parse_optional_decimal`]. The remaining call
-/// sites are not all provably safe: the C# reference client guards several of them
-/// with `HasX ? Util.StringToDecimal(..) : decimal.MaxValue`, so upstream models
-/// them as "absent means unset" too. `Bar::volume` / `Bar::wap` are the clearest
-/// case — MIDPOINT, BID and ASK bars carry no volume, and `EDecoderUtils.cs`
-/// defaults them to `decimal.MaxValue` while defaulting open/high/low/close to `0`
-/// in the same function. Those are candidates for `Option<f64>` in the follow-up
-/// decimal-quantity work; grep this name for the worklist.
+/// **Transitional.** The fields whose absent value was reachable and meaningful
+/// use [`parse_optional_decimal`] and are `Option<f64>`: the histogram sizes,
+/// `ContractDetails::{min_size, size_increment, suggested_size_increment, min_algo_size,
+/// last_price_precision, last_size_precision}`, and
+/// the realtime and historical `Bar::{volume, wap}`, which TWS omits or sends as
+/// `-1` on a bar without trade data (`docs/wire-facts/market-data.md`). The C#
+/// reference client guards several remaining call sites with `HasX ?
+/// Util.StringToDecimal(..) : decimal.MaxValue`, but a live check (server 226)
+/// found TWS sends every one it covered: tick, tick-by-tick, historical tick and
+/// depth sizes, and `Order::filled_quantity`.
+/// Grep this name for the remaining sites before assuming a new one is safe.
 pub(crate) fn parse_decimal_or_zero(opt: Option<&str>) -> Result<f64, Error> {
     Ok(parse_optional_decimal(opt)?.unwrap_or(0.0))
 }
@@ -120,7 +120,7 @@ pub(crate) fn parse_decimal_or_zero(opt: Option<&str>) -> Result<f64, Error> {
 /// field, including an explicit `"0"` (evidence: #1088, #1089). Otherwise use
 /// [`parse_decimal_or_zero`] or [`parse_optional_decimal`]: a decode error ends
 /// the stream it arrives on.
-pub(crate) fn required_decimal(opt: Option<&str>, field: &str, message: &str) -> Result<f64, Error> {
+pub(crate) fn required_decimal(opt: Option<&str>, field: &'static str, message: &str) -> Result<f64, Error> {
     required(parse_optional_decimal(opt)?, field, message)
 }
 
@@ -132,13 +132,13 @@ pub(crate) fn required_decimal(opt: Option<&str>, field: &str, message: &str) ->
 /// Accepts `Option<&str>` so proto callers can pass `proto.field.as_deref()`
 /// and text-protocol callers can pass `Some(text_str.as_str())` without
 /// allocating a wrapper.
-pub(crate) fn parse_required<T>(opt: Option<&str>, label: &str) -> Result<T, Error>
+pub(crate) fn parse_required<T>(opt: Option<&str>, label: &'static str) -> Result<T, Error>
 where
     T: std::str::FromStr<Err = Error>,
 {
     match opt {
-        Some(s) if !s.is_empty() => s.parse(),
-        _ => Err(Error::Parse(0, String::new(), format!("missing {label}"))),
+        Some(s) if !s.is_empty() => s.parse().map_err(|e: Error| e.in_field(label)),
+        _ => Err(Error::invalid_field(label, "missing")),
     }
 }
 
@@ -149,11 +149,13 @@ where
 /// Accepts `Option<&str>` so proto callers can pass `proto.field.as_deref()`
 /// and text-protocol callers can pass `Some(text_str.as_str())` without
 /// allocating a wrapper.
-pub(crate) fn parse_optional<T>(opt: Option<&str>) -> Result<Option<T>, Error>
+pub(crate) fn parse_optional<T>(opt: Option<&str>, field: &'static str) -> Result<Option<T>, Error>
 where
     T: std::str::FromStr<Err = Error>,
 {
-    opt.filter(|s| !s.is_empty()).map(|s| s.parse()).transpose()
+    opt.filter(|s| !s.is_empty())
+        .map(|s| s.parse().map_err(|e: Error| e.in_field(field)))
+        .transpose()
 }
 
 /// A proto submessage or scalar the frame is meaningless without.
@@ -166,8 +168,8 @@ where
 /// frame as `Error::Parse` instead. Defaulting is the one option neither client
 /// takes: it hands the caller data that reads as real, such as a phantom BUY
 /// order over an empty contract (docs/rules/wire/enum-typing.md).
-pub(crate) fn required<T>(field: Option<T>, name: &str, message: &str) -> Result<T, Error> {
-    field.ok_or_else(|| Error::parse_proto(name, format!("missing in {message}")))
+pub(crate) fn required<T>(field: Option<T>, name: &'static str, message: &str) -> Result<T, Error> {
+    field.ok_or_else(|| Error::invalid_field(name, format!("missing in {message}")))
 }
 
 pub(crate) fn ts(secs: i64) -> time::OffsetDateTime {
@@ -189,18 +191,18 @@ pub fn decode_contract(proto: &proto::Contract) -> Result<Contract, Error> {
     Ok(Contract {
         contract_id: proto.con_id.unwrap_or_default(),
         symbol: Symbol::from(s(&proto.symbol)),
-        security_type: parse_optional(proto.sec_type.as_deref())?.unwrap_or_else(|| SecurityType::Other(String::new())),
-        last_trade_date_or_contract_month: s(&proto.last_trade_date_or_contract_month),
-        strike: proto.strike.unwrap_or_default(),
-        right: parse_optional(proto.right.as_deref())?,
-        multiplier: proto.multiplier.map(|m| m.to_string()).unwrap_or_default(),
+        security_type: parse_optional(proto.sec_type.as_deref(), "sec_type")?,
+        last_trade_date_or_contract_month: proto.last_trade_date_or_contract_month.as_deref().and_then(Expiry::from_wire),
+        strike: crate::contracts::nonzero_strike(proto.strike),
+        right: parse_optional(proto.right.as_deref(), "right")?,
+        multiplier: proto.multiplier,
         exchange: Exchange::from(s(&proto.exchange)),
         primary_exchange: Exchange::from(s(&proto.primary_exch)),
         currency: Currency::from(s(&proto.currency)),
         local_symbol: s(&proto.local_symbol),
         trading_class: s(&proto.trading_class),
         include_expired: proto.include_expired.unwrap_or_default(),
-        security_id_type: parse_optional::<SecurityIdType>(proto.sec_id_type.as_deref())?,
+        security_id_type: parse_optional::<SecurityIdType>(proto.sec_id_type.as_deref(), "sec_id_type")?,
         security_id: s(&proto.sec_id),
         description: s(&proto.description),
         issuer_id: s(&proto.issuer_id),
@@ -229,11 +231,10 @@ pub fn decode_combo_leg(proto: &proto::ComboLeg) -> Result<ComboLeg, Error> {
     Ok(ComboLeg {
         contract_id: proto.con_id.unwrap_or_default(),
         ratio: proto.ratio.unwrap_or_default(),
-        action: parse_required::<LegAction>(proto.action.as_deref(), "LegAction")?,
+        action: parse_required::<LegAction>(proto.action.as_deref(), "action")?,
         exchange: s(&proto.exchange),
         open_close: ComboLegOpenClose::from(proto.open_close.unwrap_or_default()),
-        short_sale_slot: proto.short_sales_slot.unwrap_or_default(),
-        designated_location: s(&proto.designated_location),
+        short_sale_slot: ShortSaleSlot::from_wire(proto.short_sales_slot.unwrap_or_default(), s(&proto.designated_location)),
         exempt_code: proto.exempt_code.unwrap_or_default(),
     })
 }

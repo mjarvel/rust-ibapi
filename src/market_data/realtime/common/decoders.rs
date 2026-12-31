@@ -1,11 +1,12 @@
 use crate::contracts::OptionComputation;
 use crate::messages::ResponseMessage;
-use crate::proto::decoders::{optional_f64, parse_decimal_or_zero, parse_optional_decimal, required, ts};
+use crate::proto::decoders::{optional_f64, parse_decimal_or_zero, parse_optional, parse_optional_decimal, required, ts};
 use crate::Error;
 
+use crate::market_data::common::decoders::{decode_bar_trade_fields, decode_tick_bid_ask, decode_tick_last, decode_tick_midpoint, BarTradeFields};
 use crate::market_data::realtime::{
-    Bar, BidAsk, BidAskAttribute, DepthMarketDataDescription, MarketDepth, MarketDepthL2, MidPoint, TickAttribute, TickGeneric, TickPrice,
-    TickPriceSize, TickRequestParameters, TickSize, TickString, TickType, TickTypes, Trade, TradeAttribute,
+    Bar, DepthMarketDataDescription, MarketDepth, MarketDepthL2, Reroute, TickAttribute, TickBidAsk, TickGeneric, TickLast, TickMidpoint, TickPrice,
+    TickPriceSize, TickRequestParameters, TickSize, TickString, TickType, TickTypes,
 };
 use crate::market_data::MarketDataType;
 
@@ -13,15 +14,15 @@ pub(crate) fn decode_realtime_bar(message: &ResponseMessage) -> Result<Bar, Erro
     decode_realtime_bar_proto(message.proto()?)
 }
 
-pub(crate) fn decode_trade_tick(message: &ResponseMessage) -> Result<Trade, Error> {
+pub(crate) fn decode_trade_tick(message: &ResponseMessage) -> Result<TickLast, Error> {
     decode_trade_tick_proto(message.proto()?)
 }
 
-pub(crate) fn decode_bid_ask_tick(message: &ResponseMessage) -> Result<BidAsk, Error> {
+pub(crate) fn decode_bid_ask_tick(message: &ResponseMessage) -> Result<TickBidAsk, Error> {
     decode_bid_ask_tick_proto(message.proto()?)
 }
 
-pub(crate) fn decode_mid_point_tick(message: &ResponseMessage) -> Result<MidPoint, Error> {
+pub(crate) fn decode_mid_point_tick(message: &ResponseMessage) -> Result<TickMidpoint, Error> {
     decode_mid_point_tick_proto(message.proto()?)
 }
 
@@ -61,94 +62,97 @@ pub(crate) fn decode_market_data_type(message: &ResponseMessage) -> Result<Marke
     decode_market_data_type_proto(message.proto()?)
 }
 
+pub(crate) fn decode_reroute_market_data(message: &ResponseMessage) -> Result<Reroute, Error> {
+    decode_reroute_market_data_proto(message.proto()?)
+}
+
+pub(crate) fn decode_reroute_market_depth(message: &ResponseMessage) -> Result<Reroute, Error> {
+    decode_reroute_market_depth_proto(message.proto()?)
+}
+
 // === Protobuf decoders ===
 
 pub(crate) fn decode_realtime_bar_proto(msg: crate::proto::RealTimeBarTick) -> Result<Bar, Error> {
+    let BarTradeFields { volume, wap, count } = decode_bar_trade_fields(msg.volume.as_deref(), msg.wap.as_deref(), msg.count)?;
     Ok(Bar {
         date: ts(msg.time.unwrap_or_default()),
         open: msg.open.unwrap_or_default(),
         high: msg.high.unwrap_or_default(),
         low: msg.low.unwrap_or_default(),
         close: msg.close.unwrap_or_default(),
-        volume: parse_decimal_or_zero(msg.volume.as_deref())?,
-        wap: parse_decimal_or_zero(msg.wap.as_deref())?,
-        count: msg.count.unwrap_or_default(),
+        volume,
+        wap,
+        count,
     })
 }
 
-pub(crate) fn decode_trade_tick_proto(msg: crate::proto::TickByTickData) -> Result<Trade, Error> {
+pub(crate) fn decode_trade_tick_proto(msg: crate::proto::TickByTickData) -> Result<TickLast, Error> {
     let tick_type = msg.tick_type.unwrap_or_default();
     if !(tick_type == 1 || tick_type == 2) {
-        return Err(Error::parse_field(tick_type.to_string(), "Unexpected tick_type"));
+        return Err(Error::invalid_value(tick_type.to_string(), "unexpected tick type").in_field("tick_type"));
     }
     let Some(crate::proto::tick_by_tick_data::Tick::HistoricalTickLast(t)) = msg.tick else {
-        return Err(Error::parse_proto("tick", "missing HistoricalTickLast in TickByTickData"));
+        return Err(Error::invalid_field("tick", "missing HistoricalTickLast in TickByTickData"));
     };
-    let attr = t.tick_attrib_last.as_ref();
-    Ok(Trade {
-        time: ts(t.time.unwrap_or_default()),
-        price: t.price.unwrap_or_default(),
-        size: parse_decimal_or_zero(t.size.as_deref())?,
-        trade_attribute: TradeAttribute {
-            past_limit: attr.and_then(|a| a.past_limit).unwrap_or_default(),
-            unreported: attr.and_then(|a| a.unreported).unwrap_or_default(),
-        },
-        exchange: t.exchange.unwrap_or_default(),
-        special_conditions: t.special_conditions.unwrap_or_default(),
-    })
+    let time = ts(t.time.unwrap_or_default());
+    decode_tick_last(t, time)
 }
 
-pub(crate) fn decode_bid_ask_tick_proto(msg: crate::proto::TickByTickData) -> Result<BidAsk, Error> {
+pub(crate) fn decode_bid_ask_tick_proto(msg: crate::proto::TickByTickData) -> Result<TickBidAsk, Error> {
     let tick_type = msg.tick_type.unwrap_or_default();
     if tick_type != 3 {
-        return Err(Error::parse_field(tick_type.to_string(), "Unexpected tick_type"));
+        return Err(Error::invalid_value(tick_type.to_string(), "unexpected tick type").in_field("tick_type"));
     }
     let Some(crate::proto::tick_by_tick_data::Tick::HistoricalTickBidAsk(t)) = msg.tick else {
-        return Err(Error::parse_proto("tick", "missing HistoricalTickBidAsk in TickByTickData"));
+        return Err(Error::invalid_field("tick", "missing HistoricalTickBidAsk in TickByTickData"));
     };
-    let attr = t.tick_attrib_bid_ask.as_ref();
-    Ok(BidAsk {
-        time: ts(t.time.unwrap_or_default()),
-        bid_price: t.price_bid.unwrap_or_default(),
-        ask_price: t.price_ask.unwrap_or_default(),
-        bid_size: parse_decimal_or_zero(t.size_bid.as_deref())?,
-        ask_size: parse_decimal_or_zero(t.size_ask.as_deref())?,
-        bid_ask_attribute: BidAskAttribute {
-            bid_past_low: attr.and_then(|a| a.bid_past_low).unwrap_or_default(),
-            ask_past_high: attr.and_then(|a| a.ask_past_high).unwrap_or_default(),
-        },
-    })
+    let time = ts(t.time.unwrap_or_default());
+    decode_tick_bid_ask(t, time)
 }
 
-pub(crate) fn decode_mid_point_tick_proto(msg: crate::proto::TickByTickData) -> Result<MidPoint, Error> {
+pub(crate) fn decode_mid_point_tick_proto(msg: crate::proto::TickByTickData) -> Result<TickMidpoint, Error> {
     let tick_type = msg.tick_type.unwrap_or_default();
     if tick_type != 4 {
-        return Err(Error::parse_field(tick_type.to_string(), "Unexpected tick_type"));
+        return Err(Error::invalid_value(tick_type.to_string(), "unexpected tick type").in_field("tick_type"));
     }
     let Some(crate::proto::tick_by_tick_data::Tick::HistoricalTickMidPoint(t)) = msg.tick else {
-        return Err(Error::parse_proto("tick", "missing HistoricalTickMidPoint in TickByTickData"));
+        return Err(Error::invalid_field("tick", "missing HistoricalTickMidPoint in TickByTickData"));
     };
-    Ok(MidPoint {
-        time: ts(t.time.unwrap_or_default()),
-        mid_point: t.price.unwrap_or_default(),
-    })
+    let time = ts(t.time.unwrap_or_default());
+    Ok(decode_tick_midpoint(t, time))
 }
 
 pub(crate) fn decode_market_depth_exchanges_proto(p: crate::proto::MarketDepthExchanges) -> Result<Vec<DepthMarketDataDescription>, Error> {
-    Ok(p.depth_market_data_descriptions
+    p.depth_market_data_descriptions
         .into_iter()
-        .map(|d| DepthMarketDataDescription {
-            exchange_name: d.exchange.unwrap_or_default(),
-            security_type: d.sec_type.unwrap_or_default(),
-            listing_exchange: d.listing_exch.unwrap_or_default(),
-            service_data_type: d.service_data_type.unwrap_or_default(),
-            aggregated_group: d.agg_group.map(|g| g.to_string()),
+        .map(|d| {
+            Ok(DepthMarketDataDescription {
+                exchange: d.exchange.unwrap_or_default(),
+                security_type: parse_optional(d.sec_type.as_deref(), "sec_type")?,
+                listing_exchange: d.listing_exch.unwrap_or_default(),
+                service_data_type: d.service_data_type.unwrap_or_default(),
+                aggregated_group: d.agg_group,
+            })
         })
-        .collect())
+        .collect()
 }
 
 pub(crate) fn decode_market_data_type_proto(msg: crate::proto::MarketDataType) -> Result<MarketDataType, Error> {
     Ok(MarketDataType::from(msg.market_data_type.unwrap_or_default()))
+}
+
+pub(crate) fn decode_reroute_market_data_proto(msg: crate::proto::RerouteMarketDataRequest) -> Result<Reroute, Error> {
+    Ok(Reroute {
+        contract_id: msg.con_id.unwrap_or_default(),
+        exchange: msg.exchange.unwrap_or_default(),
+    })
+}
+
+pub(crate) fn decode_reroute_market_depth_proto(msg: crate::proto::RerouteMarketDepthRequest) -> Result<Reroute, Error> {
+    Ok(Reroute {
+        contract_id: msg.con_id.unwrap_or_default(),
+        exchange: msg.exchange.unwrap_or_default(),
+    })
 }
 
 pub(crate) fn decode_tick_request_parameters_proto(msg: crate::proto::TickReqParams) -> Result<TickRequestParameters, Error> {
@@ -158,6 +162,8 @@ pub(crate) fn decode_tick_request_parameters_proto(msg: crate::proto::TickReqPar
         min_tick: parse_decimal_or_zero(msg.min_tick.as_deref())?,
         bbo_exchange: msg.bbo_exchange.unwrap_or_default(),
         snapshot_permissions: msg.snapshot_permissions.unwrap_or_default(),
+        last_price_precision: parse_optional_decimal(msg.last_price_precision.as_deref())?,
+        last_size_precision: parse_optional_decimal(msg.last_size_precision.as_deref())?,
     })
 }
 
@@ -223,7 +229,7 @@ pub(crate) fn decode_tick_generic_proto(msg: crate::proto::TickGeneric) -> Resul
 
 pub(crate) fn decode_tick_option_computation_proto(msg: crate::proto::TickOptionComputation) -> Result<OptionComputation, Error> {
     Ok(OptionComputation {
-        field: TickType::from(msg.tick_type.unwrap_or_default()),
+        tick_type: TickType::from(msg.tick_type.unwrap_or_default()),
         tick_attribute: msg.tick_attrib,
         implied_volatility: computed(msg.implied_vol, NOT_COMPUTED),
         delta: computed(msg.delta, NOT_COMPUTED_GREEK),

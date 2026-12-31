@@ -1,10 +1,11 @@
 use std::time::Duration;
 
-use ibapi::accounts::types::{AccountGroup, AccountId, ContractId};
+use ibapi::accounts::AccountId;
+use ibapi::accounts::AccountSummaryResult;
 use ibapi::accounts::LedgerOnly;
 use ibapi::client::blocking::Client;
 use ibapi::contracts::Contract;
-use ibapi::orders::{Action, Order, OrderStatusKind, PlaceOrder};
+use ibapi::orders::{Action, Order, OrderStatusKind, OrderType, PlaceOrder};
 use ibapi::subscriptions::SubscriptionItem;
 use ibapi_integration_sync::connect;
 use ibapi_test::{require_market_open, ClientId};
@@ -66,7 +67,7 @@ fn positions_receives_data() {
 fn positions_multi_receives_data() {
     let (client, account, _client_id) = connect_and_get_account();
 
-    let subscription = client.positions_multi(Some(&account), None).expect("positions_multi failed");
+    let subscription = client.positions_multi().account(&account).subscribe().expect("positions_multi failed");
 
     let _item = subscription.next_timeout(Duration::from_secs(5));
 }
@@ -76,7 +77,7 @@ fn positions_multi_receives_data() {
 fn pnl_receives_updates() {
     let (client, account, _client_id) = connect_and_get_account();
 
-    let subscription = client.pnl(&account, None).expect("pnl failed");
+    let subscription = client.pnl(&account).subscribe().expect("pnl failed");
 
     let item = subscription.next_timeout(Duration::from_secs(10));
     assert!(item.is_some(), "expected at least one PnL update");
@@ -88,7 +89,7 @@ fn account_summary_all_tags() {
     let (client, _account, _client_id) = connect_and_get_account();
 
     let subscription = client
-        .account_summary(&AccountGroup::from("All"), &["NetLiquidation", "TotalCashValue"])
+        .account_summary("All", &["NetLiquidation", "TotalCashValue"])
         .expect("account_summary failed");
 
     let item = subscription.next_timeout(Duration::from_secs(10));
@@ -100,12 +101,31 @@ fn account_summary_all_tags() {
 fn account_summary_specific_tag() {
     let (client, _account, _client_id) = connect_and_get_account();
 
-    let subscription = client
-        .account_summary(&AccountGroup::from("All"), &["NetLiquidation"])
-        .expect("account_summary failed");
+    let subscription = client.account_summary("All", &["NetLiquidation"]).expect("account_summary failed");
 
     let item = subscription.next_timeout(Duration::from_secs(10));
     assert!(item.is_some(), "expected NetLiquidation value");
+}
+
+/// A connection gets two account summaries at a time. IB Gateway ignored the protobuf cancel, so
+/// the third request drew 322 even after the first two were cancelled (#1609).
+#[test]
+#[serial(account)]
+fn account_summary_cancel_frees_its_slot() {
+    let (client, _account, _client_id) = connect_and_get_account();
+
+    for read in 1..=3 {
+        let subscription = client.account_summary("All", &["NetLiquidation"]).expect("account_summary failed");
+        loop {
+            match subscription.next_timeout(Duration::from_secs(10)) {
+                Some(Ok(SubscriptionItem::Data(AccountSummaryResult::End))) => break,
+                Some(Ok(SubscriptionItem::Notice(notice))) => panic!("read {read}: notice {notice:?}"),
+                Some(Ok(_)) => {}
+                other => panic!("read {read}: expected the end marker, got {other:?}"),
+            }
+        }
+        subscription.cancel();
+    }
 }
 
 #[test]
@@ -125,7 +145,9 @@ fn account_updates_multi() {
     let (client, account, _client_id) = connect_and_get_account();
 
     let subscription = client
-        .account_updates_multi(Some(&account), None, LedgerOnly::Yes)
+        .account_updates_multi(LedgerOnly::Yes)
+        .account(&account)
+        .subscribe()
         .expect("account_updates_multi failed");
 
     let _item = subscription.next_timeout(Duration::from_secs(10));
@@ -139,14 +161,14 @@ fn pnl_single_receives_updates() {
 
     // Resolve AAPL contract_id
     let contract = Contract::stock("AAPL").build();
-    let details = client.contract_details(&contract).expect("contract_details failed");
+    let details = client.contract_details(&contract).fetch().expect("contract_details failed");
     let con_id = details[0].contract.contract_id;
 
     // Buy 1 share to create a position
     let buy = Order {
         action: Action::Buy,
         total_quantity: 1.0,
-        order_type: "MKT".into(),
+        order_type: Some(OrderType::Market),
         ..Default::default()
     };
     let order_id = client.next_order_id();
@@ -160,7 +182,7 @@ fn pnl_single_receives_updates() {
     }
 
     // Test pnl_single
-    let pnl_sub = client.pnl_single(&account, ContractId(con_id), None).expect("pnl_single failed");
+    let pnl_sub = client.pnl_single(&account, con_id).subscribe().expect("pnl_single failed");
     let item = pnl_sub.next_timeout(Duration::from_secs(10));
     assert!(item.is_some(), "expected at least one PnL single update");
 
@@ -168,7 +190,7 @@ fn pnl_single_receives_updates() {
     let sell = Order {
         action: Action::Sell,
         total_quantity: 1.0,
-        order_type: "MKT".into(),
+        order_type: Some(OrderType::Market),
         ..Default::default()
     };
     let sell_id = client.next_order_id();
@@ -205,13 +227,13 @@ fn set_server_log_level_succeeds() {
 /// an error code 321 "Server error when validating an API client request".
 #[test]
 #[ignore]
-fn request_fa_groups() {
+fn fa_config_groups() {
     use ibapi::accounts::FaDataType;
 
     let client_id = ClientId::get();
     let client = connect(&client_id);
 
-    let cfg = client.request_fa(FaDataType::Groups).expect("request_fa failed");
+    let cfg = client.fa_config(FaDataType::Groups).expect("fa_config failed");
     assert_eq!(cfg.fa_data_type, FaDataType::Groups);
 }
 
@@ -225,7 +247,7 @@ fn replace_fa_round_trip() {
     let client_id = ClientId::get();
     let client = connect(&client_id);
 
-    let original = client.request_fa(FaDataType::Groups).expect("request_fa failed");
+    let original = client.fa_config(FaDataType::Groups).expect("fa_config failed");
 
     let result = client.replace_fa(FaDataType::Groups, &original.xml).expect("replace_fa failed");
     assert!(!result.text.is_empty());

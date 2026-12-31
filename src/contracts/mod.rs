@@ -12,13 +12,12 @@ use serde::Deserialize;
 use serde::Serialize;
 use tick_types::TickType;
 
-use crate::encode_option_field;
+use crate::orders::ShortSaleSlot;
+use crate::Error;
 use crate::ToField;
+use crate::WireTime;
 
 // Re-export builder and contract types
-/// The largest `buffer_limit`.
-#[deprecated(since = "5.1.0", note = "use `ibapi::subscriptions::MAX_BUFFER_LIMIT`")]
-pub const MAX_BUFFER_LIMIT: usize = crate::subscriptions::MAX_BUFFER_LIMIT;
 pub use builders::*;
 pub use common::contract_builder::ContractBuilder;
 pub use contract_details_builder::ContractDetailsBuilder;
@@ -50,15 +49,13 @@ pub mod tick_types;
 
 // Models
 
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 /// SecurityType enumerates available security types
 ///
-/// `Other` preserves a wire value this crate does not model; `Display` writes
+/// `Unknown` preserves a wire value this crate does not model; `Display` writes
 /// it back unchanged. Parse a wire string with `s.parse::<SecurityType>()`.
 pub enum SecurityType {
     /// Stock (or ETF)
-    #[default]
     Stock,
     /// Option
     Option,
@@ -88,18 +85,16 @@ pub enum SecurityType {
     Crypto,
     /// Contract for difference
     CFD,
+    /// Dutch warrant or structured product (`IOPT`)
+    StructuredProduct,
+    /// Event contract (`EC`)
+    EventContract,
     /// A security type this crate does not model, holding the raw wire value
-    Other(String),
-}
-
-impl ToField for Option<SecurityType> {
-    fn to_field(&self) -> String {
-        encode_option_field(self)
-    }
+    Unknown(String),
 }
 
 impl SecurityType {
-    /// Return the IBKR wire string; for `Other` it borrows the raw value.
+    /// Return the IBKR wire string; for `Unknown` it borrows the raw value.
     pub fn as_str(&self) -> &str {
         match self {
             SecurityType::Stock => "STK",
@@ -117,7 +112,9 @@ impl SecurityType {
             SecurityType::MutualFund => "FUND",
             SecurityType::Crypto => "CRYPTO",
             SecurityType::CFD => "CFD",
-            SecurityType::Other(name) => name,
+            SecurityType::StructuredProduct => "IOPT",
+            SecurityType::EventContract => "EC",
+            SecurityType::Unknown(name) => name,
         }
     }
 
@@ -138,12 +135,14 @@ impl SecurityType {
             "FUND" => Some(Self::MutualFund),
             "CRYPTO" => Some(Self::Crypto),
             "CFD" => Some(Self::CFD),
+            "IOPT" => Some(Self::StructuredProduct),
+            "EC" => Some(Self::EventContract),
             _ => None,
         }
     }
 }
 
-impl_wire_enum!(SecurityType, fallback Other);
+impl_wire_enum!(SecurityType, fallback Unknown);
 
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -154,7 +153,9 @@ impl_wire_enum!(SecurityType, fallback Other);
 /// `Contract::bond_cusip`, `Contract::bond_isin`, `Contract::spread`) or the
 /// field-minimal [`ContractBuilder::new`] — they set the correct field types and
 /// sensible defaults for you. A bare struct literal with `..Default::default()` also
-/// works when you need full control over individual fields.
+/// works when you need full control over individual fields. It defaults to exchange `SMART`,
+/// an unset security type, and currency `USD` (see [`Currency`] for a contract listed in
+/// another currency). [`ContractBuilder::new`] leaves the exchange empty.
 ///
 /// # Examples
 ///
@@ -168,23 +169,50 @@ pub struct Contract {
     pub contract_id: i32,
     /// The underlying's asset symbol.
     pub symbol: Symbol,
-    /// Type of security (stock, option, future, etc.).
-    pub security_type: SecurityType,
-    /// The contract's last trading day or contract month (for Options and Futures).
-    /// Strings with format YYYYMM will be interpreted as the Contract Month whereas YYYYMMDD will be interpreted as Last Trading Day.
-    pub last_trade_date_or_contract_month: String,
-    /// The option's strike price.
-    pub strike: f64,
-    /// Option type (only meaningful when `security_type == SecurityType::Option`).
+    /// Type of security (stock, option, future, etc.). `None` when unset: a contract built
+    /// without one, or one TWS sent without a `secType`. Unset sends no `secType`: TWS
+    /// resolves a lookup by [`contract_id`](Self::contract_id) without one and rejects a
+    /// lookup by symbol (error 321; live: 2026-11-27).
+    pub security_type: Option<SecurityType>,
+    /// The contract's last trading day ([`Expiry::Date`], `YYYYMMDD`) or contract
+    /// month ([`Expiry::Month`], `YYYYMM`), for options and futures. `None` when
+    /// unset (stocks, an open futures query).
+    #[serde(default, deserialize_with = "types::deserialize_optional_expiry")]
+    pub last_trade_date_or_contract_month: Option<Expiry>,
+    /// The option's strike price. `None` when unset: a non-option contract, or a query for
+    /// every strike. For a contract whose
+    /// [`price_magnifier`](ContractDetails::price_magnifier) is above 1, TWS expects it in the
+    /// market-data sub-unit (`450` cents for a corn option struck at $4.50) but reports it in
+    /// contract details in the currency unit (`4.5`).
+    ///
+    /// TWS sends `0.0` on a contract with no strike (live: 2026-11-15 and 2026-11-16, paper),
+    /// so `0.0` decodes to `None`, as a missing strike does. A request sends no strike for
+    /// `None` or `Some(0.0)`: an explicit strike of `0.0` matches no contract (live: 2026-11-15,
+    /// paper). A `Some(0.0)` set directly is stored as given and is not equal to a decoded
+    /// contract's `None`; the constructors store the normalized form.
+    #[serde(default, deserialize_with = "types::deserialize_optional_strike")]
+    pub strike: Option<f64>,
+    /// Option type (only meaningful when `security_type == Some(SecurityType::Option)`).
     /// `None` on non-option contracts. Wire values are `"C"` (Call) and `"P"` (Put).
     pub right: Option<OptionRight>,
-    /// The instrument's multiplier (i.e. options, futures).
-    pub multiplier: String,
+    /// The instrument's multiplier (options, futures). `None` when unset, and on contracts TWS
+    /// sends without one: stocks, bonds, crypto and indexes (live: 2026-11-15, paper;
+    /// `docs/wire-facts/contracts.md#contractdetails-field-presence-by-security-type`). `None`
+    /// sends no multiplier. Fractional values exist: MBT and MET use `0.1` (live: 2026-12-02,
+    /// paper; `docs/wire-facts/contracts.md#multiplier-is-fractional-mbt-and-met-use-01`).
+    #[serde(default, deserialize_with = "types::deserialize_optional_multiplier")]
+    pub multiplier: Option<f64>,
     /// The destination exchange.
     pub exchange: Exchange,
     /// The underlying's currency.
     pub currency: Currency,
-    /// The contract's symbol within its primary exchange For options, this will be the OCC symbol.
+    /// The contract's symbol within its primary exchange. For US options, this is the OCC symbol.
+    ///
+    /// Other exchanges use their own layouts: `HSI25600L6` on HKFE (class, strike, month and right
+    /// letter, one-digit year), `K200992L6.KS` on KSE, `TCH DEC26 640 C` for a SEHK stock option,
+    /// a 9-digit exchange code on OSE.JPN. Read the strike, right and expiry from their fields
+    /// rather than parsing this (live: 2026-11-24, server 223;
+    /// `docs/wire-facts/contracts.md#local-symbols-of-hkfe-ose-and-kse-options`).
     pub local_symbol: String,
     /// The contract's primary exchange.
     /// For smart routed contracts, used to define contract in case of ambiguity.
@@ -220,13 +248,13 @@ impl Default for Contract {
         Self {
             contract_id: 0,
             symbol: Symbol::default(),
-            security_type: SecurityType::default(),
-            last_trade_date_or_contract_month: String::new(),
-            strike: 0.0,
+            security_type: None,
+            last_trade_date_or_contract_month: None,
+            strike: None,
             right: None,
-            multiplier: String::new(),
+            multiplier: None,
             exchange: Exchange::default(), // "SMART"
-            currency: Currency::default(),
+            currency: Currency::default(), // "USD"
             local_symbol: String::new(),
             primary_exchange: Exchange::from(""), // Empty, not "SMART"
             trading_class: String::new(),
@@ -260,7 +288,7 @@ impl Contract {
     ///     .in_currency("JPY")
     ///     .build();
     /// ```
-    pub fn stock(symbol: impl Into<Symbol>) -> StockBuilder<Symbol> {
+    pub fn stock(symbol: impl Into<Symbol>) -> StockBuilder {
         StockBuilder::new(symbol)
     }
 
@@ -277,7 +305,7 @@ impl Contract {
     ///     .build()?;
     /// # Ok::<(), ibapi::Error>(())
     /// ```
-    pub fn call(symbol: impl Into<Symbol>) -> OptionBuilder<Symbol, Missing, Missing> {
+    pub fn call(symbol: impl Into<Symbol>) -> OptionBuilder<Missing, Missing> {
         OptionBuilder::call(symbol)
     }
 
@@ -294,7 +322,7 @@ impl Contract {
     ///     .build()?;
     /// # Ok::<(), ibapi::Error>(())
     /// ```
-    pub fn put(symbol: impl Into<Symbol>) -> OptionBuilder<Symbol, Missing, Missing> {
+    pub fn put(symbol: impl Into<Symbol>) -> OptionBuilder<Missing, Missing> {
         OptionBuilder::put(symbol)
     }
 
@@ -306,7 +334,7 @@ impl Contract {
     /// use ibapi::contracts::{Contract, ContractMonth};
     ///
     /// let es = Contract::futures("ES")
-    ///     .expires_in(ContractMonth::new(2024, 3))
+    ///     .expires_in(ContractMonth::new(2024, 3).expect("valid month"))
     ///     .build();
     /// ```
     ///
@@ -319,7 +347,7 @@ impl Contract {
     ///
     /// let es = Contract::futures("ES").build(); // no `build` without a month terminal
     /// ```
-    pub fn futures(symbol: impl Into<Symbol>) -> FuturesBuilder<Symbol, Missing> {
+    pub fn futures(symbol: impl Into<Symbol>) -> FuturesBuilder<Missing> {
         FuturesBuilder::new(symbol)
     }
 
@@ -334,8 +362,61 @@ impl Contract {
     ///     .on_exchange("CME")
     ///     .build();
     /// ```
-    pub fn continuous_futures(symbol: impl Into<Symbol>) -> ContinuousFuturesBuilder<Symbol> {
+    ///
+    /// # Front month
+    ///
+    /// [`Client::front_month`](crate::Client::front_month) turns a continuous future into the
+    /// contract IB currently treats as its front month, typed
+    /// [`Future`](SecurityType::Future).
+    pub fn continuous_futures(symbol: impl Into<Symbol>) -> ContinuousFuturesBuilder {
         ContinuousFuturesBuilder::new(symbol)
+    }
+
+    /// Starts a query for the option contracts listed on `underlying`.
+    ///
+    /// Pass `underlying` as `contract_details` returns it. The query is `OPT` on `SMART` for a
+    /// stock, ETF or index, and `FOP` on the future's exchange for a future or continuous
+    /// future. It names no strike, so TWS returns every matching listed contract in one reply.
+    /// Narrow it by expiry, right or trading class, then pass it to
+    /// [`Client::option_contracts`](crate::Client::option_contracts).
+    ///
+    /// `option_chain` returns expiries and strikes, not contracts, and most of their combinations
+    /// are not listed; it stays the cheap way to see which expiries and strikes exist. What TWS
+    /// returns for this query (live 2026-11-24, server 223, and 2026-12-03, server 226):
+    ///
+    /// - A futures-option reply spans several futures: ES December 2026 options belong to ESZ6
+    ///   and ESH7. `option_contracts` keeps the ones on `underlying`.
+    /// - TWS narrows expiries by one date or one month only; filter a range of expiries or
+    ///   strikes from the rows. Strikes are in currency units, while `option_chain` strikes of a
+    ///   magnified product are in its sub-unit (see
+    ///   [`price_magnifier`](ContractDetails::price_magnifier)).
+    /// - Without an expiry a reply can take over a minute, with every row at the end; one month
+    ///   took 0.8 to 20 seconds. Asking per month bounds each reply.
+    ///
+    /// The `SMART` default was probed for US underlyings only; elsewhere set the option exchange
+    /// with [`on_exchange`](OptionsQueryBuilder::on_exchange). Measurements:
+    /// `docs/wire-facts/contracts.md`, "Listing option contracts".
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] if `underlying` is not a stock,
+    /// index, future or continuous future, or is a future with no exchange.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ibapi::contracts::{Contract, ContractMonth, SecurityType};
+    ///
+    /// let es = Contract::futures("ES").on_exchange("CME").expires_in(ContractMonth::new(2026, 12)?).build();
+    /// let query = Contract::options_on(&es)?.expiring_in(ContractMonth::new(2026, 12)?).puts();
+    /// assert_eq!(query.build().security_type, Some(SecurityType::FuturesOption));
+    ///
+    /// let bond = Contract { security_type: Some(SecurityType::Bond), ..Default::default() };
+    /// assert!(Contract::options_on(&bond).is_err());
+    /// # Ok::<(), ibapi::Error>(())
+    /// ```
+    pub fn options_on(underlying: &Contract) -> Result<OptionsQueryBuilder, crate::Error> {
+        OptionsQueryBuilder::new(underlying)
     }
 
     /// Creates a forex contract builder.
@@ -364,30 +445,24 @@ impl Contract {
         CryptoBuilder::new(symbol)
     }
 
-    /// Creates an index contract.
+    /// Creates an index contract builder.
+    ///
+    /// [`on_exchange`](IndexBuilder::on_exchange) is required before
+    /// [`build`](IndexBuilder::build): TWS resolves an index only on its host exchange, which
+    /// differs by index. The currency is optional and unset by default; a wrong one draws error
+    /// 200. Set [`in_currency`](IndexBuilder::in_currency) to the index's own currency to send
+    /// what 5.x sent (live: 2026-11-29; `docs/wire-facts/contracts.md#index-exchanges-that-resolve`).
     ///
     /// # Examples
     ///
     /// ```
     /// use ibapi::contracts::Contract;
     ///
-    /// let spx = Contract::index("SPX");
+    /// let spx = Contract::index("SPX").on_exchange("CBOE").build();
+    /// let dax = Contract::index("DAX").on_exchange("EUREX").in_currency("EUR").build();
     /// ```
-    pub fn index(symbol: &str) -> Contract {
-        let (exchange, currency): (Exchange, Currency) = match symbol {
-            "SPX" | "NDX" | "DJI" | "RUT" => ("CBOE".into(), "USD".into()),
-            "DAX" => ("EUREX".into(), "EUR".into()),
-            "FTSE" => ("LSE".into(), "GBP".into()),
-            _ => ("SMART".into(), "USD".into()),
-        };
-
-        Contract {
-            symbol: Symbol::new(symbol),
-            security_type: SecurityType::Index,
-            exchange,
-            currency,
-            ..Default::default()
-        }
+    pub fn index(symbol: impl Into<Symbol>) -> IndexBuilder {
+        IndexBuilder::new(symbol)
     }
 
     /// Create a bond contract with CUSIP identifier
@@ -439,7 +514,7 @@ impl Contract {
 
         Contract {
             symbol: Symbol::new(security_id.clone()),
-            security_type: SecurityType::Bond,
+            security_type: Some(SecurityType::Bond),
             security_id_type: Some(security_id_type),
             security_id,
             exchange: "SMART".into(),
@@ -450,9 +525,11 @@ impl Contract {
 
     /// Creates a spread/combo contract builder for the combo `symbol`.
     ///
-    /// The symbol is usually the underlying. For a combo across underlyings, TWS's samples join
-    /// them with a comma (`"IBKR,MCD"`). TWS rejects a combo without one with 321, so
-    /// [`build`](SpreadBuilder::build) rejects an empty symbol.
+    /// The symbol is usually the underlying. For a combo across underlyings, join them with a
+    /// comma in the order TWS lists them, which was alphabetical in the two pairs probed (`AAPL,IBM` on TWS 223 too): legs
+    /// SPY then QQQ need `"QQQ,SPY"`, and `"SPY,QQQ"` is rejected with 478 (live: 2026-11-26,
+    /// `docs/wire-facts/orders.md#combo-bag-orders`). TWS rejects a combo without a symbol
+    /// with 321, so [`build`](SpreadBuilder::build) rejects an empty one.
     ///
     /// # Examples
     ///
@@ -465,6 +542,46 @@ impl Contract {
     /// ```
     pub fn spread(symbol: impl Into<Symbol>) -> SpreadBuilder {
         SpreadBuilder::new(symbol)
+    }
+
+    /// Creates a spread/combo contract builder whose symbol and currency come from its legs.
+    ///
+    /// Add the legs with [`leg`](SpreadBuilder::leg), from the leg contracts
+    /// [`contract_details`](crate::client::Client::contract_details) returns.
+    /// [`build`](SpreadBuilder::build) then sets:
+    ///
+    /// - **Symbol**: the leg symbols, sorted bytewise and joined with a comma (`"AAPL,IBM"`).
+    ///   TWS rejects a symbol that doesn't match the legs with 478, and echoes this form for
+    ///   the pairs probed (`docs/wire-facts/orders.md#combo-bag-orders`).
+    /// - **Currency**: the first leg's that has one, else `USD`. TWS rejects a SMART combo
+    ///   without one with 321.
+    ///
+    /// [`in_currency`](SpreadBuilder::in_currency) overrides the currency. To name the symbol
+    /// yourself, start from [`spread`](Self::spread). Legs added by contract id with
+    /// [`add_leg`](SpreadBuilder::add_leg) carry no symbol, so a combo built only from them
+    /// fails `build` with an empty symbol.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ibapi::contracts::{Contract, LegAction};
+    ///
+    /// // Leg contracts as `contract_details` returns them.
+    /// let long_call = Contract { contract_id: 101, symbol: "AAPL".into(), currency: "USD".into(), ..Default::default() };
+    /// let short_call = Contract { contract_id: 102, symbol: "AAPL".into(), currency: "USD".into(), ..Default::default() };
+    ///
+    /// let vertical = Contract::spread_from_legs()
+    ///     .leg(&long_call, LegAction::Buy)
+    ///     .done()
+    ///     .leg(&short_call, LegAction::Sell)
+    ///     .done()
+    ///     .build()?;
+    /// assert_eq!(vertical.symbol.as_str(), "AAPL");
+    /// assert_eq!(vertical.combo_legs[1].contract_id, 102);
+    /// # Ok::<(), ibapi::Error>(())
+    /// ```
+    pub fn spread_from_legs() -> SpreadBuilder {
+        SpreadBuilder::from_legs()
     }
 
     /// Creates a news contract from the specified provider code.
@@ -481,7 +598,7 @@ impl Contract {
     pub fn news(provider_code: &str) -> Contract {
         Contract {
             symbol: Symbol::new(format!("{provider_code}:{provider_code}_ALL")),
-            security_type: SecurityType::News,
+            security_type: Some(SecurityType::News),
             exchange: Exchange::from(provider_code),
             ..Default::default()
         }
@@ -495,29 +612,30 @@ impl Contract {
     /// # Arguments
     /// * `symbol` - Symbol of the underlying asset
     /// * `expiration_date` - Expiration date of option contract (YYYYMMDD)
-    /// * `strike` - Strike price of the option contract
+    /// * `strike` - Strike price of the option contract. `0.0` is stored as `None`, so
+    ///   `contract_details` lists every strike of the expiry
     /// * `right` - `OptionRight::Call` or `OptionRight::Put`
     ///
     /// # Examples
     ///
     /// ```
-    /// use ibapi::contracts::{Contract, OptionRight, Symbol};
+    /// use ibapi::contracts::{Contract, ExpirationDate, OptionRight, Symbol};
     ///
-    /// let call = Contract::option("AAPL", "20240119", 150.0, OptionRight::Call);
+    /// let call = Contract::option("AAPL", ExpirationDate::new(2024, 1, 19).expect("valid date"), 150.0, OptionRight::Call);
     /// assert_eq!(call.symbol, Symbol::from("AAPL"));
-    /// assert_eq!(call.strike, 150.0);
+    /// assert_eq!(call.strike, Some(150.0));
     /// assert_eq!(call.right, Some(OptionRight::Call));
     /// ```
     // Legacy all-required convenience kept flat; `call()` / `put()` are the builder path
     // (docs/rules/style/param-budget.md).
-    pub fn option(symbol: &str, expiration_date: &str, strike: f64, right: OptionRight) -> Contract {
+    pub fn option(symbol: impl Into<Symbol>, expiration_date: ExpirationDate, strike: f64, right: OptionRight) -> Contract {
         Contract {
             symbol: symbol.into(),
-            security_type: SecurityType::Option,
+            security_type: Some(SecurityType::Option),
             exchange: "SMART".into(),
             currency: "USD".into(),
-            last_trade_date_or_contract_month: expiration_date.into(),
-            strike,
+            last_trade_date_or_contract_month: Some(expiration_date.into()),
+            strike: crate::contracts::nonzero_strike(Some(strike)),
             right: Some(right),
             ..Default::default()
         }
@@ -525,11 +643,15 @@ impl Contract {
 
     /// Returns true if this contract represents a bag/combo order.
     pub fn is_bag(&self) -> bool {
-        self.security_type == SecurityType::Spread
+        self.security_type == Some(SecurityType::Spread)
     }
 }
 
 /// A single component within a combo contract.
+///
+/// `ComboLeg::default()` has `contract_id` and `ratio` `0`, and neither is sent. TWS rejects a
+/// leg without a ratio with error 321; it does not read a missing ratio as `1`
+/// (live 2026-11-15, paper; `docs/wire-facts/orders.md#combo-bag-orders`).
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ComboLeg {
@@ -546,16 +668,17 @@ pub struct ComboLeg {
     /// Specifies whether an order is an open or closing order.
     /// For institutional customers to determine if this order is to open or close a position.
     pub open_close: ComboLegOpenClose,
-    /// For stock legs when doing short selling. Set to 1 = clearing broker, 2 = third party.
-    pub short_sale_slot: i32,
-    /// When ShortSaleSlot is 2, this field shall contain the designated location.
-    pub designated_location: String,
-    /// Regulation SHO code for the leg (0 = none).
+    /// For stock legs when doing institutional short selling: where the shares come from, with
+    /// the designated location for [`ShortSaleSlot::ThirdParty`] (same type as
+    /// [`Order::short_sale_slot`](crate::orders::Order::short_sale_slot)).
+    /// [`ShortSaleSlot::None`] is sent as no value, and an absent value decodes to it.
+    pub short_sale_slot: ShortSaleSlot,
+    /// Short sale uptick rule code for the leg: `0` does not apply the rule, `-1` applies it
+    /// (`ComboLeg.proto`). `0` is sent as no value.
     pub exempt_code: i32,
 }
 
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 /// OpenClose specifies whether an order is an open or closing order.
 pub enum ComboLegOpenClose {
     /// Same as the parent security. This is the only option for retail customers. Wire code `0`.
@@ -598,31 +721,88 @@ pub struct ContractDetails {
     /// The market name for this product.
     pub market_name: String,
     /// The minimum allowed price variation. Note that many securities vary their minimum tick size according to their price. This value will only show the smallest of the different minimum tick sizes regardless of the product's price. Full information about the minimum increment price structure can be obtained with the reqMarketRule function or the IB Contract and Security Search site.
+    ///
+    /// It is the increment of the first band of the rule that
+    /// `market_rule_id(&details.contract.exchange)` returns, whatever the price. A contract can
+    /// carry different rules per exchange: an SNDL option queried on SMART reports 0.01, and
+    /// queried on CBOE 0.05 (live: 2026-12-01, server 226). Within a rule, 7203 on TSEJ (rule
+    /// 1460: 0.1 below 1,000 JPY, 0.5 from 1,000) reports 0.1 while trading near 2,000, and ES
+    /// options (rule 235: 0.05 below 5, up to 0.5 from 100) report 0.05. To check a price, use
+    /// the band for that price in the rule from [`market_rule_id`](Self::market_rule_id), scaled
+    /// by [`price_magnifier`](Self::price_magnifier) (live: 2026-11-25, server 223;
+    /// `docs/wire-facts/contracts.md#market-rule-ids-align-with-valid-exchanges`; scaling: live
+    /// 2026-12-01, server 226, `docs/wire-facts/contracts.md#price-magnifier-units`).
     pub min_tick: f64,
-    /// Allows execution and strike prices to be reported consistently with market data, historical data and the order price, i.e. Z on LIFFE is reported in Index points and not GBP. In TWS versions prior to 972, the price magnifier is used in defining future option strike prices (e.g. in the API the strike is specified in dollars, but in TWS it is specified in cents). In TWS versions 972 and higher, the price magnifier is not used in defining futures option strike prices so they are consistent in TWS and the API.
+    /// How many market-data price units make one currency unit: `100` for a contract quoted in
+    /// a sub-unit, such as CBOT corn in cents or an LSE stock in pence, otherwise `1`. TWS sent
+    /// `1` or `100` for every contract checked, never `0` (live: 2026-11-23, server 223).
+    ///
+    /// For a contract with a magnifier above 1, TWS uses both units:
+    ///
+    /// | Value | Unit | ZC corn |
+    /// | --- | --- | --- |
+    /// | Market data and historical bar prices | sub-unit | `449` |
+    /// | [`OptionChain::strikes`] | sub-unit | `450` |
+    /// | [`Contract::strike`] in a request | sub-unit | `450` |
+    /// | [`Contract::strike`] in contract details | currency unit | `4.5` |
+    /// | [`OptionComputation::option_price`] and [`OptionComputation::underlying_price`] | currency unit | `0.07875`, `4.4875` |
+    /// | The underlying price passed to `calculate_option_price` | currency unit | `4.49` |
+    /// | [`min_tick`](Self::min_tick) | currency unit | `0.0025` |
+    /// | `market_rule` band edges and increments | currency unit | `0.0025` |
+    ///
+    /// So price × multiplier / magnifier is the notional value (ZC `449` × `5000` / `100` is
+    /// $22,450), even where the sub-unit is not a currency: the FTSE 100 future (`Z` on ICEEU)
+    /// trades in index points with a magnifier of `100` and a multiplier of `1000`.
+    ///
+    /// IB's documentation says that from TWS 972 the magnifier no longer applies to
+    /// futures-option strikes. Of the strike values, only contract details report the currency
+    /// unit: a ZC option requested with strike `4.5` draws error 200 and needs `450`, and
+    /// `historical_data` rejects the contract details' own contract (strike `4.5` with its
+    /// contract id) the same way. Send the strike multiplied by the magnifier, or no strike (`None`)
+    /// with the contract id (`docs/wire-facts/contracts.md#price-magnifier-units`).
     pub price_magnifier: i32,
     /// Supported order types for this product.
     pub order_types: Vec<String>,
-    /// Valid exchange fields when placing an order for this contract.
-    /// The list of exchanges will is provided in the same order as the corresponding MarketRuleIds list.
+    /// Valid exchange fields when placing an order for this contract, in the
+    /// same order as [`market_rule_ids`](Self::market_rule_ids).
     pub valid_exchanges: Vec<String>,
     /// For derivatives, the contract ID (conID) of the underlying instrument.
-    pub under_contract_id: i32,
+    pub underlying_contract_id: i32,
     /// Descriptive name of the product.
     pub long_name: String,
-    /// Typically the contract month of the underlying for a Future contract.
-    pub contract_month: String,
+    /// The contract month, [`Expiry::Month`] (`YYYYMM`), when TWS sends it (derivatives and
+    /// bonds); `None` for a stock.
+    /// Not always the month of [`real_expiration_date`](Self::real_expiration_date): CL `CLF7`
+    /// sends `202701` and expires `20261221`. Text in another form is kept as
+    /// [`Expiry::Unknown`] rather than failing the response. *Live 2026-12-02, paper Gateway,
+    /// server 226; `docs/wire-facts/contracts.md`.*
+    #[serde(default, deserialize_with = "types::deserialize_optional_expiry")]
+    pub contract_month: Option<Expiry>,
     /// The industry classification of the underlying/product. For example, Financial.
     pub industry: String,
     /// The industry category of the underlying. For example, InvestmentSvc.
     pub category: String,
     /// The industry subcategory of the underlying. For example, Brokerage.
     pub subcategory: String,
-    /// The time zone for the trading hours of the product. For example, EST.
+    /// The zone of [`trading_hours`](Self::trading_hours) and
+    /// [`liquid_hours`](Self::liquid_hours) for the requested exchange, as a legacy zone name
+    /// (`US/Eastern`, `US/Central`, `MET`, `GB-Eire`, `Japan`, `Hongkong` seen live); on SMART it
+    /// can be the listing's zone (`US/Central` for SPXW). Not always the zone of
+    /// [`last_trade_time`](Self::last_trade_time): see
+    /// [`last_trade_date_time`](Self::last_trade_date_time).
     pub time_zone_id: String,
-    /// The trading hours of the product. This value will contain the trading hours of the current day as well as the next's. For example, 20090507:0700-1830,1830-2330;20090508:CLOSED. In TWS versions 965+ there is an option in the Global Configuration API settings to return 1 month of trading hours. In TWS version 970+, the format includes the date of the closing time to clarify potential ambiguity, ex: 20180323:0400-20180323:2000;20180326:0400-20180326:2000 The trading hours will correspond to the hours for the product on the associated exchange. The same instrument can have different hours on different exchanges.
+    /// The trading hours of the product on the requested exchange, one entry per session, in
+    /// wall clock time in [`time_zone_id`](Self::time_zone_id). TWS 970 and later send
+    /// `YYYYMMDD:HHMM-YYYYMMDD:HHMM` or `YYYYMMDD:CLOSED`, covering about a week from the
+    /// request date (a TWS setting extends it to a month), e.g.
+    /// `["20261112:1700-20261113:1600", "20261114:CLOSED"]`. The same instrument can have
+    /// different hours on different exchanges. [`trading_sessions`](Self::trading_sessions)
+    /// parses them.
     pub trading_hours: Vec<String>,
-    /// The liquid hours of the product. This value will contain the liquid hours (regular trading hours) of the contract on the specified exchange. Format for TWS versions until 969: 20090507:0700-1830,1830-2330;20090508:CLOSED. In TWS versions 965+ there is an option in the Global Configuration API settings to return 1 month of trading hours. In TWS v970 and above, the format includes the date of the closing time to clarify potential ambiguity, e.g. 20180323:0930-20180323:1600;20180326:0930-20180326:1600.
+    /// The liquid hours (regular trading hours) of the product on the requested exchange, in the
+    /// same form as [`trading_hours`](Self::trading_hours). A date can hold two sessions, and a
+    /// date the full session trades can be `CLOSED` here.
+    /// [`liquid_sessions`](Self::liquid_sessions) parses them.
     pub liquid_hours: Vec<String>,
     /// Contains the Economic Value Rule name and the respective optional argument. The two values should be separated by a colon. For example, aussieBond:YearsToExpiration=3. When the optional argument is not present, the first value will be followed by a colon.
     pub ev_rule: String,
@@ -633,18 +813,35 @@ pub struct ContractDetails {
     /// A list of contract identifiers that the customer is allowed to view. CUSIP/ISIN/etc. For US stocks, receiving the ISIN requires the CUSIP market data subscription. For Bonds, the CUSIP or ISIN is input directly into the symbol field of the Contract class.
     pub sec_id_list: Vec<TagValue>,
     /// For derivatives, the symbol of the underlying contract.
-    pub under_symbol: String,
-    /// For derivatives, returns the underlying security type.
-    pub under_security_type: String,
-    /// The list of market rule IDs separated by comma Market rule IDs can be used to determine the minimum price increment at a given price.
-    pub market_rule_ids: Vec<String>,
-    /// Real expiration date. Requires TWS 968+ and API v973.04+. Python API specifically requires API v973.06+.
-    pub real_expiration_date: String,
-    /// Last trade time.
+    pub underlying_symbol: String,
+    /// For a derivative, the security type of its underlying: [`Stock`](SecurityType::Stock)
+    /// for a stock option, [`Future`](SecurityType::Future) for a futures option,
+    /// [`Index`](SecurityType::Index) for a future on an index. `None` when the contract has no
+    /// underlying, as for a stock or an index.
+    pub underlying_security_type: Option<SecurityType>,
+    /// Market rule ids, one per entry of [`valid_exchanges`](Self::valid_exchanges)
+    /// and in the same order: the rule for that exchange. Ids can differ by
+    /// exchange, so look one up with [`market_rule_id`](Self::market_rule_id)
+    /// rather than taking the first.
+    /// Pass it to `market_rule` for the price increments at a given price.
+    pub market_rule_ids: Vec<i32>,
+    /// The real expiration date, [`Expiry::Date`] (`YYYYMMDD`), for a derivative; `None` for a
+    /// stock. Text in another form is kept as [`Expiry::Unknown`] rather than failing the
+    /// response. *Live 2026-12-02, paper Gateway, server 226; `docs/wire-facts/contracts.md`.*
+    #[serde(default, deserialize_with = "types::deserialize_optional_expiry")]
+    pub real_expiration_date: Option<Expiry>,
+    /// The time of day the contract stops trading on its last trading day, wall clock with no
+    /// zone: `HH:MM:SS`, or empty when TWS sends the date alone.
+    /// [`last_trade_date_time`](Self::last_trade_date_time) joins it with the date. For an
+    /// option on a US stock or ETF it was New York time in every probe, whatever
+    /// [`time_zone_id`](Self::time_zone_id) says. Under the gateway's "UTC format" or "operator
+    /// timezone" setting the clock is UTC or the operator's zone instead;
+    /// [`ContractDetailsWithLastTrade::last_trade`] says which.
     pub last_trade_time: String,
     /// Stock type.
     pub stock_type: String,
-    /// How the product settles on expiry: "Physical" or "Cash". Empty when TWS omits it.
+    /// How the product settles on expiry: `"Cash"` or `"Physical Delivery"`. Empty for a stock
+    /// and when TWS omits it (live: 2026-12-01, server 226; `docs/wire-facts/contracts.md`).
     pub settlement_method: String,
     /// The nine-character bond CUSIP. For Bonds only. Receiving CUSIPs requires a CUSIP market data subscription.
     pub cusip: String,
@@ -659,7 +856,7 @@ pub struct ContractDetails {
     /// If true, the bond can be called by the issuer under certain conditions. This field is currently not available from the TWS API. For Bonds only.
     pub callable: bool,
     /// Values are True or False. If true, the bond can be sold back to the issuer under certain conditions. This field is currently not available from the TWS API. For Bonds only.
-    pub putable: bool,
+    pub puttable: bool,
     /// The interest rate used to calculate the amount you will receive in interest payments over the course of the year. This field is currently not available from the TWS API. For Bonds only.
     pub coupon: f64,
     /// Values are True or False. If true, the bond can be converted to stock under certain conditions. This field is currently not available from the TWS API. For Bonds only.
@@ -678,6 +875,12 @@ pub struct ContractDetails {
     pub notes: String,
     /// Order's minimal size.
     ///
+    /// For TSE and SEHK stocks this is the board lot (7203 on TSEJ: 100; 5 on SEHK: 400), and
+    /// [`size_increment`](Self::size_increment) equals it. TWS rejects a smaller order with 388,
+    /// and one that is not a multiple of the lot with 461; with the two fields equal, the probe
+    /// could not tell which governs the 461 (live: 2026-11-24, server 223;
+    /// `docs/wire-facts/contracts.md#board-lots-min_size-and-size_increment`).
+    ///
     /// `None` when TWS reports no size rules for the contract (field absent,
     /// empty, or an "unset" sentinel); `Some(0.0)` is a real zero.
     pub min_size: Option<f64>,
@@ -689,6 +892,27 @@ pub struct ContractDetails {
     ///
     /// `None` when TWS reports no size rules for the contract; see [`Self::min_size`].
     pub suggested_size_increment: Option<f64>,
+    /// IBKR's `minAlgoSize`; by its name, a minimum algo-order size.
+    ///
+    /// A live check found `Some(0.0)` on every contract probed (stock, future, forex, crypto,
+    /// event contract), including AAPL, which takes algo orders, so `0` does not mean algos are
+    /// refused (`docs/wire-facts/contracts.md#event-contract-minalgosize-and-precision-fields`).
+    /// `None` when TWS leaves it out.
+    #[serde(default)]
+    pub min_algo_size: Option<f64>,
+    /// Last price precision, IBKR's `lastPricePrecision`: a step such as `0.000001`, not a digit
+    /// count.
+    ///
+    /// A live check found it only on a stock (AAPL, `0.000001`, smaller than its `min_tick`),
+    /// and `None` on futures, forex, crypto and event contracts. What the step governs is
+    /// undocumented
+    /// (`docs/wire-facts/contracts.md#event-contract-minalgosize-and-precision-fields`).
+    #[serde(default)]
+    pub last_price_precision: Option<f64>,
+    /// Last size precision, IBKR's `lastSizePrecision`: a step such as `0.000001`, not a digit
+    /// count. Seen with [`last_price_precision`](Self::last_price_precision); see there.
+    #[serde(default)]
+    pub last_size_precision: Option<f64>,
 
     // Fund fields (populated only for FUND security type)
     /// Fund name.
@@ -728,14 +952,219 @@ pub struct ContractDetails {
 
     /// Ineligibility reasons for the contract.
     pub ineligibility_reasons: Vec<IneligibilityReason>,
+
+    // event contracts (ForecastEx)
+    /// An event contract's topic, such as `"US Fed Funds Target Rate"`. Empty for other
+    /// contracts. IBKR's `eventContract1`.
+    #[serde(default)]
+    pub event_contract_topic: String,
+    /// An event contract's description: its strike, expiry and right, such as
+    /// `"FF Jan28'27 3.125"`. Empty for other contracts. IBKR's `eventContractDescription1`.
+    #[serde(default)]
+    pub event_contract_description: String,
+    /// An event contract's full question, such as `"Will the US Fed Funds Target Rate be set
+    /// above 3.125% at the FOMC meeting ending January 27, 2027?"`. Empty for other
+    /// contracts. IBKR's `eventContractDescription2`.
+    #[serde(default)]
+    pub event_contract_question: String,
+}
+
+impl ContractDetails {
+    /// The market rule id for `exchange`, one of [`valid_exchanges`](Self::valid_exchanges);
+    /// pass it to `market_rule` for that exchange's price increments.
+    ///
+    /// Pass the exchange the order is sent to. TWS checks an order's price against that
+    /// exchange's rule, and SMART can have its own: 7203 LMT 2000.1 was accepted on SMART (rule
+    /// 3407, 0.1 below 10,000 JPY) and refused with 110 on TSEJ (rule 1460, 0.5 above 1,000) (live:
+    /// 2026-11-25, server 223; `docs/wire-facts/contracts.md#market-rule-ids-align-with-valid-exchanges`).
+    ///
+    /// `None` when `exchange` is not a valid exchange, or when the two lists
+    /// differ in length, so the ids can't be matched to exchanges (TWS sends
+    /// them aligned).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ibapi::contracts::ContractDetails;
+    ///
+    /// let mut details = ContractDetails::default();
+    /// details.valid_exchanges = vec!["SMART".into(), "IBIS".into()];
+    /// details.market_rule_ids = vec![1874, 1943];
+    /// assert_eq!(details.market_rule_id("IBIS"), Some(1943));
+    /// assert_eq!(details.market_rule_id("NYSE"), None);
+    /// ```
+    pub fn market_rule_id(&self, exchange: &str) -> Option<i32> {
+        if self.valid_exchanges.len() != self.market_rule_ids.len() {
+            return None;
+        }
+        self.valid_exchanges
+            .iter()
+            .zip(&self.market_rule_ids)
+            .find_map(|(valid, &id)| (valid == exchange).then_some(id))
+    }
+
+    /// The sessions of [`trading_hours`](Self::trading_hours), in the order TWS lists them.
+    ///
+    /// Times are wall clock in [`time_zone_id`](Self::time_zone_id); see [`TradingSession`]. The
+    /// list covers about a week from the request date, so a date outside it (a distant expiry)
+    /// has no session here.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Parse`] for an entry that is neither `YYYYMMDD:HHMM-YYYYMMDD:HHMM` nor
+    /// `YYYYMMDD:CLOSED`, the forms TWS 970 and later send.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ibapi::contracts::{ContractDetails, TradingSession};
+    /// use time::macros::{date, datetime};
+    ///
+    /// let mut details = ContractDetails::default();
+    /// details.trading_hours = vec!["20261112:1700-20261113:1600".into(), "20261114:CLOSED".into()];
+    /// assert_eq!(
+    ///     details.trading_sessions()?,
+    ///     vec![
+    ///         TradingSession::Open { start: datetime!(2026-11-12 17:00), end: datetime!(2026-11-13 16:00) },
+    ///         TradingSession::Closed(date!(2026 - 11 - 14)),
+    ///     ]
+    /// );
+    /// # Ok::<(), ibapi::Error>(())
+    /// ```
+    pub fn trading_sessions(&self) -> Result<Vec<TradingSession>, Error> {
+        parse_sessions(&self.trading_hours)
+    }
+
+    /// The sessions of [`liquid_hours`](Self::liquid_hours) (regular trading hours), in the
+    /// order TWS lists them. Same forms and errors as [`trading_sessions`](Self::trading_sessions).
+    ///
+    /// # Examples
+    ///
+    /// A date can hold two liquid sessions:
+    ///
+    /// ```
+    /// use ibapi::contracts::{ContractDetails, TradingSession};
+    /// use time::macros::datetime;
+    ///
+    /// let mut details = ContractDetails::default();
+    /// details.liquid_hours = vec!["20261118:0830-20261118:1600".into(), "20261118:1700-20261119:1600".into()];
+    /// assert_eq!(
+    ///     details.liquid_sessions()?,
+    ///     vec![
+    ///         TradingSession::Open { start: datetime!(2026-11-18 08:30), end: datetime!(2026-11-18 16:00) },
+    ///         TradingSession::Open { start: datetime!(2026-11-18 17:00), end: datetime!(2026-11-19 16:00) },
+    ///     ]
+    /// );
+    /// # Ok::<(), ibapi::Error>(())
+    /// ```
+    pub fn liquid_sessions(&self) -> Result<Vec<TradingSession>, Error> {
+        parse_sessions(&self.liquid_hours)
+    }
+
+    /// The last trading day at [`last_trade_time`](Self::last_trade_time): the date of the
+    /// contract's [`last_trade_date_or_contract_month`](Contract::last_trade_date_or_contract_month)
+    /// with the time TWS sent beside it, as wall clock with no zone applied. Tag 4 is the field
+    /// the time was split from, so the date comes from there, not from
+    /// [`Contract::last_trade_date`].
+    ///
+    /// `None` when TWS sent the date alone, or when the expiry is not a date: a contract month,
+    /// or a bond's zoned text (see [`maturity`](Self::maturity)). Whether a US equity option
+    /// comes with a time is not fixed; it may appear as the expiry nears. The trading sessions
+    /// don't fill the gap: a session's close is not the last trade time.
+    ///
+    /// **Don't localize it with [`time_zone_id`](Self::time_zone_id) for an option on a US stock
+    /// or ETF.** Its time was New York time on every exchange probed, but requested on CBOE or
+    /// CBOE2 it is labeled `US/Central` and on PSE `US/Pacific`, one or three hours off. Weekly
+    /// index options (SPXW, XSP, RUTW, OEX, VIXW, NDXP), futures options and EUREX options were
+    /// seen in `time_zone_id`; the AM-settled SPX time is unexplained
+    /// (`docs/wire-facts/contracts.md#last-trade-time-and-the-expiry-session`).
+    ///
+    /// **`time_zone_id` describes the default gateway setting only.** Under "UTC format" the
+    /// wall clock is UTC (ESZ6: `14:30:00`, not `08:30:00`), and under "operator timezone" it is
+    /// the operator's zone, while `time_zone_id` stays `US/Central`. Fetch with
+    /// [`fetch_with_last_trade`](ContractDetailsBuilder::fetch_with_last_trade) to get the
+    /// rendering TWS sent in [`ContractDetailsWithLastTrade::last_trade`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Parse`] when `last_trade_time` is not `HH:MM:SS`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ibapi::contracts::ContractDetails;
+    /// use time::macros::datetime;
+    ///
+    /// // ESZ6 as TWS sends it: tag 4 `20261218 08:30:00 US/Central`.
+    /// let mut details = ContractDetails::default();
+    /// details.contract.last_trade_date_or_contract_month = Some("20261218".parse()?);
+    /// details.last_trade_time = "08:30:00".into();
+    /// assert_eq!(details.last_trade_date_time()?, Some(datetime!(2026-12-18 08:30)));
+    /// # Ok::<(), ibapi::Error>(())
+    /// ```
+    pub fn last_trade_date_time(&self) -> Result<Option<time::PrimitiveDateTime>, Error> {
+        let Some(date) = self.contract.last_trade_date_or_contract_month.as_ref().and_then(Expiry::date) else {
+            return Ok(None);
+        };
+        if self.last_trade_time.is_empty() {
+            return Ok(None);
+        }
+        let time = time::Time::parse(&self.last_trade_time, time::macros::format_description!("[hour]:[minute]:[second]"))
+            .map_err(|_| Error::invalid_value(self.last_trade_time.clone(), "expected last trade time HH:MM:SS"))?;
+        Ok(Some(time::Date::from(date).with_time(time)))
+    }
+}
+
+/// A contract-details row with the last-trade timestamp in the rendering TWS sent it in,
+/// from [`ContractDetailsBuilder::fetch_with_last_trade`].
+///
+/// [`ContractDetails`] keeps only the wall clock of that timestamp
+/// ([`last_trade_time`](ContractDetails::last_trade_time)), and which zone the clock is in
+/// depends on a gateway setting that [`time_zone_id`](ContractDetails::time_zone_id) does not
+/// follow. [`last_trade`](Self::last_trade) keeps the rest.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ContractDetailsWithLastTrade {
+    /// The contract details returned by the request.
+    pub details: ContractDetails,
+    /// The last trade date and time as TWS rendered it, picked by the gateway setting "Send
+    /// instrument-specific attributes for dual-mode API client in". For ESZ6, whose
+    /// [`time_zone_id`](ContractDetails::time_zone_id) is `US/Central` under every setting:
+    ///
+    /// | Setting | Tag 4 | `last_trade` |
+    /// |---|---|---|
+    /// | Instrument timezone (default) | `20261218 08:30:00 US/Central` | [`WireTime::Zoned`] |
+    /// | Operator timezone | `20261218 09:30:00 America/New_York` | [`WireTime::Zoned`] |
+    /// | UTC format | `20261218-14:30:00` | [`WireTime::Utc`] |
+    ///
+    /// `None` when TWS sent the date alone, a contract month, or text in neither shape (a bond's
+    /// `HH:MM` time).
+    ///
+    /// TWS converts between the settings from its own label, so the CBOE mislabel described on
+    /// [`last_trade_date_time`](ContractDetails::last_trade_date_time) carries through: an AAPL
+    /// option on CBOE came back as `16:15:00 US/Central`, `22:15:00` UTC and
+    /// `17:15:00 America/New_York`, so none of the three is the instant trading stops. CBOE2 and
+    /// PSE, mislabeled the same way under the default setting, were not probed under the
+    /// other two.
+    /// *Live 2026-12-09, paper Gateway, server 226;
+    /// `docs/wire-facts/contracts.md#last-trade-time-and-the-gateway-date-setting`.*
+    pub last_trade: Option<WireTime>,
+}
+
+/// Parses `trading_hours` / `liquid_hours` entries, skipping empty ones.
+fn parse_sessions(entries: &[String]) -> Result<Vec<TradingSession>, Error> {
+    entries
+        .iter()
+        .map(|entry| entry.trim())
+        .filter(|entry| !entry.is_empty())
+        .map(str::parse)
+        .collect()
 }
 
 /// Fund distribution policy indicator (`fundDistributionPolicyIndicator`).
 ///
 /// No `Default`: [`ContractDetails::fund_distribution_policy_indicator`] is
 /// `None` when TWS sends no value.
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum FundDistributionPolicyIndicator {
     /// Accumulation fund. Wire value `N`.
     AccumulationFund,
@@ -772,8 +1201,7 @@ impl_wire_enum!(FundDistributionPolicyIndicator, fallback Unknown);
 ///
 /// No `Default`: [`ContractDetails::fund_asset_type`] is `None` when TWS sends
 /// no value.
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum FundAssetType {
     /// Other asset types. Wire value `000`.
     Others,
@@ -864,17 +1292,18 @@ impl ToField for Vec<TagValue> {
 ///
 /// A value is `None` when TWS has not computed it yet.
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct OptionComputation {
     /// Specifies the type of option computation.
-    pub field: TickType,
+    pub tick_type: TickType,
     /// 0 – return based, 1- price based.
     pub tick_attribute: Option<i32>,
     /// The implied volatility calculated by the TWS option modeler, using the specified tick type value.
     pub implied_volatility: Option<f64>,
     /// The option delta value.
     pub delta: Option<f64>,
-    /// The option price.
+    /// The option price, in the currency unit even for a contract whose market data uses a
+    /// sub-unit (see [`ContractDetails::price_magnifier`]).
     pub option_price: Option<f64>,
     /// The present value of dividends expected on the option’s underlying.
     pub present_value_dividend: Option<f64>,
@@ -884,13 +1313,14 @@ pub struct OptionComputation {
     pub vega: Option<f64>,
     /// The option theta value.
     pub theta: Option<f64>,
-    /// The price of the underlying.
+    /// The price of the underlying, in the currency unit like
+    /// [`option_price`](Self::option_price).
     pub underlying_price: Option<f64>,
 }
 
 /// Option chain metadata for a specific underlying security.
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OptionChain {
     /// The contract ID of the underlying security.
     pub underlying_contract_id: i32,
@@ -900,9 +1330,16 @@ pub struct OptionChain {
     pub multiplier: String,
     /// Exchange for which the derivative is hosted.
     pub exchange: String,
-    /// A list of the expiries for the options of this underlying on this exchange.
-    pub expirations: Vec<String>,
-    /// A list of the possible strikes for options of this underlying on this exchange.
+    /// The expiries of the options of this underlying on this exchange, as TWS lists them. TWS
+    /// sends dates (`YYYYMMDD`, [`Expiry::Date`]) for stock, index and futures option chains; a
+    /// `YYYYMM` entry is an [`Expiry::Month`], other text is kept as [`Expiry::Unknown`], and an
+    /// empty entry is dropped. `Expiry` has no order: take the dates with [`Expiry::date`] to sort
+    /// them or find the nearest.
+    pub expirations: Vec<Expiry>,
+    /// A list of the possible strikes for options of this underlying on this exchange, in the
+    /// unit TWS expects in a request: the market-data sub-unit for a contract whose
+    /// [`price_magnifier`](ContractDetails::price_magnifier) is above 1 (`450` for a corn option
+    /// struck at $4.50, which contract details report as `4.5`).
     pub strikes: Vec<f64>,
 }
 
@@ -910,16 +1347,19 @@ pub struct OptionChain {
 
 /// Contract data and list of derivative security types
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ContractDescription {
     /// Fully qualified contract metadata.
     pub contract: Contract,
-    /// Derivative security types available for the contract.
-    pub derivative_security_types: Vec<String>,
+    /// Security types of the derivatives listed on this contract, such as
+    /// [`Option`](SecurityType::Option), [`Warrant`](SecurityType::Warrant) or
+    /// [`Future`](SecurityType::Future). A code the crate doesn't model is
+    /// [`SecurityType::Unknown`]; an empty entry is dropped.
+    pub derivative_security_types: Vec<SecurityType>,
 }
 
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 /// Minimum price increment structure for a particular market rule ID.
 pub struct MarketRule {
     /// Market Rule ID requested.
@@ -930,7 +1370,7 @@ pub struct MarketRule {
 
 /// Price ladder entry describing the minimum tick between price bands.
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PriceIncrement {
     /// Lower inclusive edge where the increment applies.
     pub low_edge: f64,
@@ -944,7 +1384,7 @@ pub struct PriceIncrement {
 /// (e.g. `"a6"`). Each entry maps a bit position in the consolidated
 /// quote to the underlying exchange and its single-letter abbreviation.
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SmartComponent {
     /// Bit position in the consolidated quote.
     pub bit_number: i32,
@@ -953,9 +1393,6 @@ pub struct SmartComponent {
     /// Single-letter exchange abbreviation (e.g. `"P"` for Pacific).
     pub exchange_letter: String,
 }
-
-// ContractBuilder is deprecated - use the new builder methods on Contract instead
-// e.g., Contract::stock(), Contract::call(), Contract::put(), etc.
 
 #[cfg(test)]
 #[path = "mod_tests.rs"]

@@ -23,15 +23,15 @@ fn main() -> anyhow::Result<()> {
     // SPY calls for one expiry month two months out: hundreds of rows. Read the first few, then stop.
     let contract = Contract {
         symbol: Symbol::from("SPY"),
-        security_type: SecurityType::Option,
+        security_type: Some(SecurityType::Option),
         exchange: Exchange::from("SMART"),
         currency: Currency::from("USD"),
-        last_trade_date_or_contract_month: contract_month_from_now(2),
+        last_trade_date_or_contract_month: Some(contract_month_from_now(2).into()),
         right: Some(OptionRight::Call),
         ..Default::default()
     };
 
-    let request = client.contract_details_stream(&contract);
+    let request = client.contract_details(&contract);
     println!("request id: {}", request.request_id());
 
     let subscription = request.subscribe()?;
@@ -47,6 +47,7 @@ fn main() -> anyhow::Result<()> {
                 }
             }
             SubscriptionItem::Notice(notice) => println!("notice: {notice}"),
+            SubscriptionItem::Gap(gap) => anyhow::bail!("rows missing: {gap}"),
         }
     }
 
@@ -54,8 +55,8 @@ fn main() -> anyhow::Result<()> {
 }
 
 /// The contract month `months` ahead of the current UTC month, as `YYYYMM`.
-fn contract_month_from_now(months: i32) -> String {
+fn contract_month_from_now(months: i32) -> ContractMonth {
     let today = time::OffsetDateTime::now_utc();
     let index = today.year() * 12 + (today.month() as i32 - 1) + months;
-    format!("{:04}{:02}", index / 12, index % 12 + 1)
+    ContractMonth::new((index / 12) as u16, (index % 12 + 1) as u8).expect("month is 1-12")
 }

@@ -6,25 +6,17 @@ use time_tz::{timezones::db::america::NEW_YORK, OffsetDateTimeExt};
 
 pub const GATEWAY: &str = "127.0.0.1:4002";
 
-// Common contract IDs for tests. Verify with `client.contract_details(...)` if
+// Common contract IDs for tests. Verify with `client.contract_details(...).fetch()` if
 // IB ever re-numbers them.
 pub const AAPL_CON_ID: i32 = 265598;
 pub const TSLA_CON_ID: i32 = 76792991;
 pub const SPY_CON_ID: i32 = 756733;
 
-/// Build a TWS condition timestamp for today at the given hour/minute in
-/// `YYYYMMDD HH:MM:SS US/Eastern` form. TWS rejects timestamps without an
-/// explicit zone (warning code 2174).
-pub fn condition_time_today(hour: u8, minute: u8) -> String {
-    let now = time::OffsetDateTime::now_utc();
-    format!(
-        "{:04}{:02}{:02} {:02}:{:02}:00 US/Eastern",
-        now.year(),
-        now.month() as u8,
-        now.day(),
-        hour,
-        minute
-    )
+/// A time-condition threshold: today's UTC date at `hour:minute` UTC (`19:30` is
+/// 14:30 US/Eastern in winter). The builder sends it as `YYYYMMDD HH:MM:SS UTC`.
+pub fn condition_time_today(hour: u8, minute: u8) -> time::OffsetDateTime {
+    let time = time::Time::from_hms(hour, minute, 0).expect("valid hour and minute");
+    time::OffsetDateTime::now_utc().replace_time(time)
 }
 
 /// Today's date as `YYYYMMDD` in UTC. Suitable for IBKR algo `activeTimeStart`/
@@ -35,9 +27,7 @@ pub fn yyyymmdd_today() -> String {
     yyyymmdd_from_now(0)
 }
 
-/// The UTC date `days` from now as `YYYYMMDD`. Compares lexically against
-/// `Contract::last_trade_date_or_contract_month`, which TWS renders in the
-/// same form.
+/// The UTC date `days` from now as `YYYYMMDD`, the form TWS uses for option expirations.
 pub fn yyyymmdd_from_now(days: i64) -> String {
     let date = time::OffsetDateTime::now_utc() + time::Duration::days(days);
     format!("{:04}{:02}{:02}", date.year(), date.month() as u8, date.day())

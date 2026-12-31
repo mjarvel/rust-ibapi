@@ -3,7 +3,8 @@ use crate::common::test_utils::helpers;
 use crate::common::test_utils::helpers::assert_rejects_text_framing;
 use crate::common::test_utils::helpers::{binary_text, proto_error_response, proto_response, CapturingSink};
 use crate::messages::IncomingMessages;
-use crate::messages::{HANDSHAKE_DECODE_FAILURE_CODE, HANDSHAKE_UNKNOWN_FRAME_CODE, MESSAGE_ID_LEN, UNKNOWN_MESSAGE_TYPE_CODE};
+use crate::messages::MESSAGE_ID_LEN;
+use crate::notices::{DroppedFrame, NoticeEvent};
 use crate::testdata::builders::orders::next_valid_id;
 use crate::testdata::builders::ResponseProtoEncoder;
 use std::sync::{Arc, Mutex};
@@ -17,7 +18,7 @@ const CLIENT_ID: i32 = 100;
 #[derive(Default)]
 struct DiscardingSink;
 impl NoticeSink for DiscardingSink {
-    fn deliver(&self, _: Notice) {}
+    fn deliver(&self, _: NoticeEvent) {}
 }
 
 fn empty_ctx<'a>() -> StartupHandshakeContext<'a> {
@@ -48,7 +49,18 @@ fn notice_sink_ctx(sink: &CapturingSink) -> StartupHandshakeContext<'_> {
 
 /// Context with both a startup callback AND a capturing notice sink. Used to
 /// verify decode-failure routing (callback should NOT fire; sink should
-/// receive the synthesized notice).
+/// receive the dropped frame).
+/// The sink's most recent event is a [`DroppedFrame::DecodeFailed`] for `expected`.
+fn assert_decode_failed(sink: &CapturingSink, expected: IncomingMessages) {
+    match sink.last() {
+        Some(NoticeEvent::DroppedFrame(DroppedFrame::DecodeFailed { kind, error })) => {
+            assert_eq!(kind, expected);
+            assert!(!error.is_empty(), "the decoder's error must be carried");
+        }
+        other => panic!("expected DecodeFailed for {expected:?}, got {other:?}"),
+    }
+}
+
 fn full_ctx<'a>(cb: &'a (dyn Fn(StartupMessage) + Send + Sync), sink: &'a CapturingSink) -> StartupHandshakeContext<'a> {
     StartupHandshakeContext {
         client_id: CLIENT_ID,
@@ -58,7 +70,7 @@ fn full_ctx<'a>(cb: &'a (dyn Fn(StartupMessage) + Send + Sync), sink: &'a Captur
 }
 
 #[test]
-fn dispatch_unsolicited_open_order_decode_failure_emits_notice() {
+fn dispatch_unsolicited_open_order_decode_failure_emits_dropped_frame() {
     // Sparse text-framed OpenOrder — decoder calls proto() and rejects.
     let message = ResponseMessage::from("5\0123\0AAPL\0STK\0");
 
@@ -70,17 +82,11 @@ fn dispatch_unsolicited_open_order_decode_failure_emits_notice() {
     dispatch_unsolicited_message(&message, &full_ctx(&cb, &sink));
 
     assert!(!*cb_fired.lock().unwrap(), "callback must not fire on decode failure");
-    let notice = sink.last().expect("notice sink should receive decode-failure notice");
-    assert_eq!(notice.code, HANDSHAKE_DECODE_FAILURE_CODE);
-    assert!(
-        notice.message.contains("OpenOrder"),
-        "notice message should name the kind: {}",
-        notice.message
-    );
+    assert_decode_failed(&sink, IncomingMessages::OpenOrder);
 }
 
 #[test]
-fn dispatch_unsolicited_order_status_decode_failure_emits_notice() {
+fn dispatch_unsolicited_order_status_decode_failure_emits_dropped_frame() {
     let message = ResponseMessage::from("3\0456\0Filled\0100\0");
 
     let cb_fired = Arc::new(Mutex::new(false));
@@ -91,9 +97,7 @@ fn dispatch_unsolicited_order_status_decode_failure_emits_notice() {
     dispatch_unsolicited_message(&message, &full_ctx(&cb, &sink));
 
     assert!(!*cb_fired.lock().unwrap(), "callback must not fire on decode failure");
-    let notice = sink.last().expect("notice sink should receive decode-failure notice");
-    assert_eq!(notice.code, HANDSHAKE_DECODE_FAILURE_CODE);
-    assert!(notice.message.contains("OrderStatus"), "notice should name the kind: {}", notice.message);
+    assert_decode_failed(&sink, IncomingMessages::OrderStatus);
 }
 
 #[test]
@@ -167,9 +171,9 @@ fn dispatch_unsolicited_account_download_end_typed() {
 }
 
 #[test]
-fn dispatch_unsolicited_unknown_emits_notice() {
+fn dispatch_unsolicited_unknown_emits_dropped_frame() {
     // NewsBulletins (msg_type=14) — no typed variant in StartupMessage.
-    // Catch-all fires the notice sink with HANDSHAKE_UNKNOWN_FRAME_CODE.
+    // Catch-all reports DroppedFrame::UnexpectedInHandshake.
     let message = ResponseMessage::from("14\0\0");
 
     let cb_fired = Arc::new(Mutex::new(false));
@@ -180,14 +184,12 @@ fn dispatch_unsolicited_unknown_emits_notice() {
     dispatch_unsolicited_message(&message, &full_ctx(&cb, &sink));
 
     assert!(!*cb_fired.lock().unwrap(), "callback must not fire for unknown handshake frame");
-    let notice = sink.last().expect("notice sink should receive unknown-frame notice");
-    assert_eq!(notice.code, HANDSHAKE_UNKNOWN_FRAME_CODE);
-    assert!(
-        notice.message.contains("NewsBulletins"),
-        "notice should name the kind: {}",
-        notice.message
+    assert_eq!(
+        sink.last(),
+        Some(NoticeEvent::DroppedFrame(DroppedFrame::UnexpectedInHandshake {
+            kind: IncomingMessages::NewsBulletins
+        }))
     );
-    assert!(notice.is_handshake_synthetic());
 }
 
 #[test]
@@ -198,36 +200,47 @@ fn dispatch_unsolicited_notice_warning_invokes_notice_sink() {
     let sink = CapturingSink::default();
     dispatch_unsolicited_message(&message, &notice_sink_ctx(&sink));
 
-    let got = sink.last().expect("notice sink didn't receive notice");
+    let got = sink.last_notice().expect("notice sink didn't receive notice");
     assert_eq!(got.code, 2104);
     assert_eq!(got.message, "Market data farm OK");
 }
 
-/// 326 ends the handshake with `ClientIdInUse`; any other handshake error
-/// is only a notice. Both reach the notice sink.
+/// What ends the handshake: 326 as `ClientIdInUse`, 10141 as
+/// `PaperDisclaimerNotAccepted`.
+/// Any other handshake error is only a notice. All reach the notice sink.
 #[test]
 fn parse_account_info_error_frames() {
-    // (name, code, client id in use)
-    let cases = [("client id in use", 326, true), ("farm warning", 2104, false), ("hard error", 504, false)];
+    #[derive(Debug, PartialEq)]
+    enum Ends {
+        No,
+        ClientIdInUse,
+        Disclaimer,
+    }
+    let cases = [
+        ("client id in use", 326, Ends::ClientIdInUse),
+        ("paper disclaimer not accepted", 10141, Ends::Disclaimer),
+        ("farm warning", 2104, Ends::No),
+        ("hard error", 504, Ends::No),
+    ];
 
-    for (name, code, in_use) in cases {
+    for (name, code, expected) in cases {
         let message = proto_error_response(-1, code, "msg");
         let sink = CapturingSink::default();
 
-        let result = ConnectionHandler::default().parse_account_info(&message, &notice_sink_ctx(&sink));
-
-        match result {
+        let ends = match ConnectionHandler::default().parse_account_info(&message, &notice_sink_ctx(&sink)) {
             Err(Error::ClientIdInUse { client_id }) => {
-                assert!(in_use, "{name}: unexpected ClientIdInUse");
                 assert_eq!(client_id, CLIENT_ID, "{name}");
+                Ends::ClientIdInUse
             }
+            Err(Error::PaperDisclaimerNotAccepted) => Ends::Disclaimer,
             Ok(info) => {
-                assert!(!in_use, "{name}: expected ClientIdInUse");
                 assert_eq!(info.next_order_id, None, "{name}");
+                Ends::No
             }
             Err(e) => panic!("{name}: unexpected error {e:?}"),
-        }
-        assert_eq!(sink.last().map(|n| n.code), Some(code), "{name}: notice still delivered");
+        };
+        assert_eq!(ends, expected, "{name}");
+        assert_eq!(sink.last_notice().map(|n| n.code), Some(code), "{name}: notice still delivered");
     }
 }
 
@@ -239,7 +252,7 @@ fn dispatch_unsolicited_notice_hard_error_invokes_notice_sink() {
     let sink = CapturingSink::default();
     dispatch_unsolicited_message(&message, &notice_sink_ctx(&sink));
 
-    assert_eq!(sink.last().expect("sink missed").code, 504);
+    assert_eq!(sink.last_notice().expect("sink missed").code, 504);
 }
 
 #[test]
@@ -367,7 +380,11 @@ fn require_protobuf_support_rejects_older() {
     let err = require_protobuf_support(actual).expect_err("older versions must be rejected");
 
     match &err {
-        Error::ServerVersion(required, got, msg) => {
+        Error::ServerVersion {
+            required,
+            actual: got,
+            feature: msg,
+        } => {
             assert_eq!(*required, server_versions::PROTOBUF_REST_MESSAGES_3);
             assert_eq!(*got, actual);
             assert!(msg.contains("protobuf"), "message should mention protobuf: {msg}");
@@ -391,7 +408,7 @@ fn require_protobuf_support_rejects_previous_scan_data_floor() {
     let previous_floor = server_versions::PROTOBUF_SCAN_DATA;
     let err = require_protobuf_support(previous_floor).expect_err("previous floor must now be rejected");
     match err {
-        Error::ServerVersion(required, got, _) => {
+        Error::ServerVersion { required, actual: got, .. } => {
             assert_eq!(required, server_versions::PROTOBUF_REST_MESSAGES_3);
             assert_eq!(got, previous_floor);
         }
@@ -672,7 +689,7 @@ fn startup_message_message_type_typed_variants() {
         IncomingMessages::AccountDownloadEnd
     );
     assert_eq!(
-        StartupMessage::Execution(ExecutionData::default()).message_type(),
+        StartupMessage::ExecutionData(ExecutionData::default()).message_type(),
         IncomingMessages::ExecutionData
     );
     assert_eq!(
@@ -680,7 +697,7 @@ fn startup_message_message_type_typed_variants() {
         IncomingMessages::CommissionsAndFeesReport
     );
     assert_eq!(
-        StartupMessage::CompletedOrder(OrderData::default()).message_type(),
+        StartupMessage::CompletedOrder(crate::orders::CompletedOrder::default()).message_type(),
         IncomingMessages::CompletedOrder
     );
     assert_eq!(StartupMessage::ExecutionDataEnd.message_type(), IncomingMessages::ExecutionDataEnd);
@@ -793,7 +810,7 @@ fn dispatch_unsolicited_account_update_no_callback_is_noop() {
 fn dispatch_unsolicited_account_value_decode_failure_emits_notice() {
     use crate::messages::IncomingMessages;
 
-    // Garbage proto bytes for AccountValue: Error::ProtobufDecode surfaces as a synthesized notice.
+    // Garbage proto bytes for AccountValue: Error::ProtobufDecode surfaces as DroppedFrame::DecodeFailed.
     let message = proto_response(IncomingMessages::AccountValue, vec![0xFF, 0xFF, 0xFF]);
 
     let cb_fired = Arc::new(Mutex::new(false));
@@ -804,9 +821,7 @@ fn dispatch_unsolicited_account_value_decode_failure_emits_notice() {
     dispatch_unsolicited_message(&message, &full_ctx(&cb, &sink));
 
     assert!(!*cb_fired.lock().unwrap(), "callback must not fire on decode failure");
-    let notice = sink.last().expect("notice sink should receive decode-failure notice");
-    assert_eq!(notice.code, HANDSHAKE_DECODE_FAILURE_CODE);
-    assert!(notice.message.contains("AccountValue"));
+    assert_decode_failed(&sink, IncomingMessages::AccountValue);
 }
 
 // =============================================================================
@@ -828,8 +843,8 @@ fn dispatch_unsolicited_execution_typed() {
     let captured: Arc<Mutex<Option<crate::orders::ExecutionData>>> = Arc::new(Mutex::new(None));
     let captured_clone = captured.clone();
     let cb = move |msg: StartupMessage| match msg {
-        StartupMessage::Execution(e) => *captured.lock().unwrap() = Some(e),
-        other => panic!("expected Execution, got {other:?}"),
+        StartupMessage::ExecutionData(e) => *captured.lock().unwrap() = Some(e),
+        other => panic!("expected ExecutionData, got {other:?}"),
     };
 
     dispatch_unsolicited_message(&message, &startup_ctx(&cb));
@@ -863,10 +878,10 @@ fn dispatch_unsolicited_commission_and_fees_report_typed() {
 fn dispatch_unsolicited_completed_order_typed() {
     use crate::testdata::builders::orders::CompletedOrderResponse;
 
-    let builder = CompletedOrderResponse::default();
+    let builder = CompletedOrderResponse::default().order_id(17);
     let message = proto_frame(IncomingMessages::CompletedOrder, &builder);
 
-    let captured: Arc<Mutex<Option<crate::orders::OrderData>>> = Arc::new(Mutex::new(None));
+    let captured: Arc<Mutex<Option<crate::orders::CompletedOrder>>> = Arc::new(Mutex::new(None));
     let captured_clone = captured.clone();
     let cb = move |msg: StartupMessage| match msg {
         StartupMessage::CompletedOrder(o) => *captured.lock().unwrap() = Some(o),
@@ -875,8 +890,7 @@ fn dispatch_unsolicited_completed_order_typed() {
 
     dispatch_unsolicited_message(&message, &startup_ctx(&cb));
     let got = captured_clone.lock().unwrap().take().expect("callback didn't fire");
-    // Completed orders carry the sentinel order_id = -1 per decode_completed_order_proto.
-    assert_eq!(got.order_id, -1);
+    assert_eq!(got.order.order_id, 17);
 }
 
 #[test]
@@ -930,9 +944,7 @@ fn dispatch_unsolicited_execution_decode_failure_emits_notice() {
     dispatch_unsolicited_message(&message, &full_ctx(&cb, &sink));
 
     assert!(!*cb_fired.lock().unwrap(), "callback must not fire on decode failure");
-    let notice = sink.last().expect("notice sink should receive decode-failure notice");
-    assert_eq!(notice.code, HANDSHAKE_DECODE_FAILURE_CODE);
-    assert!(notice.message.contains("ExecutionData"));
+    assert_decode_failed(&sink, IncomingMessages::ExecutionData);
 }
 
 #[test]
@@ -947,9 +959,7 @@ fn dispatch_unsolicited_commission_and_fees_report_decode_failure_emits_notice()
     dispatch_unsolicited_message(&message, &full_ctx(&cb, &sink));
 
     assert!(!*cb_fired.lock().unwrap(), "callback must not fire on decode failure");
-    let notice = sink.last().expect("notice sink should receive decode-failure notice");
-    assert_eq!(notice.code, HANDSHAKE_DECODE_FAILURE_CODE);
-    assert!(notice.message.contains("CommissionsAndFeesReport"));
+    assert_decode_failed(&sink, IncomingMessages::CommissionsAndFeesReport);
 }
 
 #[test]
@@ -964,9 +974,7 @@ fn dispatch_unsolicited_completed_order_decode_failure_emits_notice() {
     dispatch_unsolicited_message(&message, &full_ctx(&cb, &sink));
 
     assert!(!*cb_fired.lock().unwrap(), "callback must not fire on decode failure");
-    let notice = sink.last().expect("notice sink should receive decode-failure notice");
-    assert_eq!(notice.code, HANDSHAKE_DECODE_FAILURE_CODE);
-    assert!(notice.message.contains("CompletedOrder"));
+    assert_decode_failed(&sink, IncomingMessages::CompletedOrder);
 }
 
 #[test]
@@ -1014,9 +1022,9 @@ fn dispatch_unsolicited_completed_orders_end_no_callback_is_noop() {
     assert_eq!(sink.count(), 0);
 }
 
-/// An id that maps to no kind raises UNKNOWN_MESSAGE_TYPE_CODE during the
-/// handshake too, not HANDSHAKE_UNKNOWN_FRAME_CODE: one condition, one code,
-/// whether or not a reconnect is in flight.
+/// An id that maps to no kind raises `UnknownType` during the handshake too,
+/// not `UnexpectedInHandshake`: one condition, one event, whether or not a
+/// reconnect is in flight.
 #[test]
 fn dispatch_unsolicited_unrecognized_id_raises_unknown_message_type() {
     let message = parse_raw_message(&helpers::unknown_message_frame()).expect("well-formed frame");
@@ -1024,28 +1032,29 @@ fn dispatch_unsolicited_unrecognized_id_raises_unknown_message_type() {
     let sink = CapturingSink::default();
     dispatch_unsolicited_message(&message, &notice_sink_ctx(&sink));
 
-    let notice = sink.last().expect("an unrecognized id must raise a notice");
-    assert_eq!(notice.code, UNKNOWN_MESSAGE_TYPE_CODE);
-    assert!(!notice.is_handshake_synthetic());
-    assert!(
-        notice.message.contains(&helpers::UNKNOWN_MESSAGE_ID.to_string()),
-        "notice must name the offending id, got {:?}",
-        notice.message
+    assert_eq!(
+        sink.last(),
+        Some(NoticeEvent::DroppedFrame(DroppedFrame::UnknownType {
+            message_id: Some(helpers::UNKNOWN_MESSAGE_ID)
+        }))
     );
 }
 
 #[test]
-fn dispatch_unsolicited_unknown_no_callback_still_notices() {
+fn dispatch_unsolicited_unknown_no_callback_still_reports() {
     // NewsBulletins (14). Unknown handshake kind always fires the notice
-    // sink regardless of callback presence — synthesized notices target
+    // sink regardless of callback presence — dropped frames target
     // `Client::notice_stream()`, decoupled from the typed startup callback.
     let message = ResponseMessage::from("14\0\0");
 
     let sink = CapturingSink::default();
     dispatch_unsolicited_message(&message, &notice_sink_ctx(&sink));
-    let notice = sink.last().expect("notice sink should receive unknown-frame notice");
-    assert_eq!(notice.code, HANDSHAKE_UNKNOWN_FRAME_CODE);
-    assert!(notice.is_handshake_synthetic());
+    assert_eq!(
+        sink.last(),
+        Some(NoticeEvent::DroppedFrame(DroppedFrame::UnexpectedInHandshake {
+            kind: IncomingMessages::NewsBulletins
+        }))
+    );
 }
 
 #[test]
@@ -1129,8 +1138,210 @@ fn parse_handshake_ack_works() {
             }
             (Expect::Rejected, Err(Error::ConnectionRejected(msg))) => assert!(msg.contains("server may be rejecting"), "{name}: {msg}"),
             (Expect::Io(kind), Err(Error::Io(err))) => assert_eq!(err.kind(), kind, "{name}"),
-            (Expect::Parse, Err(Error::Parse(..))) => {}
+            (Expect::Parse, Err(Error::Parse { .. })) => {}
             (_, other) => panic!("{name}: unexpected result {other:?}"),
         }
     }
+}
+
+const RESTART: &str = "protocol.md#tws-restart-and-reconnect";
+const DISCLAIMER_WAITING: &str = "protocol.md#a-paper-tws-waiting-at-its-disclaimer-after-a-restart";
+const RESTART_REFUSED_THEN_CONNECTED: &str = "protocol.md#a-paper-tws-restart-that-refuses-the-port-then-connects";
+const FIRST_CONNECT_DURING_STARTUP: &str = "ASSUMED: start a client with connect_retry_for while TWS restarts, and record each attempt's error";
+const API_DISABLED_OR_UNTRUSTED_HOST: &str =
+    "ASSUMED: connect to TWS with its API disabled, and from a host it does not trust, and record each error";
+const CLIENT_ID_IN_USE: &str = "protocol.md#duplicate-client-id-326";
+
+/// The budget the policy table runs with.
+const BUDGET_SECS: f64 = 10.0;
+
+/// What the policy does after the failed attempt.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Then {
+    /// Wait this many seconds, then try again.
+    Wait(f64),
+    /// Fail with the attempt's error.
+    Fail,
+}
+
+/// One row of [`connect_retry_rows`].
+type RetryRow = (&'static str, Error, f64, Then, &'static [&'static str]);
+
+fn notice(code: i32) -> Error {
+    Error::Notice(crate::common::test_utils::helpers::test_notice(code, "msg"))
+}
+
+/// The first connect's retry policy, `ConnectRetry::delay` with a
+/// [`BUDGET_SECS`] budget: the error, the time since the first attempt began,
+/// what follows, and the evidence.
+fn connect_retry_rows() -> Vec<RetryRow> {
+    use std::io::{Error as IoError, ErrorKind};
+
+    let io = |kind: ErrorKind| Error::Io(IoError::from(kind));
+    vec![
+        (
+            "port refused (also TWS not running)",
+            io(ErrorKind::ConnectionRefused),
+            0.0,
+            Then::Wait(1.0),
+            &[RESTART, DISCLAIMER_WAITING, RESTART_REFUSED_THEN_CONNECTED],
+        ),
+        (
+            "reset in the handshake",
+            io(ErrorKind::ConnectionReset),
+            0.0,
+            Then::Wait(1.0),
+            &[RESTART, FIRST_CONNECT_DURING_STARTUP],
+        ),
+        (
+            "the reset met on a write",
+            io(ErrorKind::BrokenPipe),
+            0.0,
+            Then::Wait(1.0),
+            &[FIRST_CONNECT_DURING_STARTUP],
+        ),
+        (
+            "a broken socket (the async socket after a write the reset cut off)",
+            Error::ConnectionReset,
+            0.0,
+            Then::Wait(1.0),
+            &[FIRST_CONNECT_DURING_STARTUP],
+        ),
+        (
+            "paper disclaimer not accepted (10141)",
+            Error::PaperDisclaimerNotAccepted,
+            0.0,
+            Then::Wait(1.0),
+            &[RESTART, DISCLAIMER_WAITING],
+        ),
+        (
+            "another notice",
+            notice(504),
+            0.0,
+            Then::Fail,
+            &["LIBRARY: only 10141 was seen from a restarting TWS"],
+        ),
+        (
+            "handshake closed",
+            Error::ConnectionRejected("eof".into()),
+            0.0,
+            Then::Fail,
+            &[API_DISABLED_OR_UNTRUSTED_HOST],
+        ),
+        (
+            "end of file after the handshake ack",
+            io(ErrorKind::UnexpectedEof),
+            0.0,
+            Then::Fail,
+            &[FIRST_CONNECT_DURING_STARTUP],
+        ),
+        (
+            "connection aborted",
+            io(ErrorKind::ConnectionAborted),
+            0.0,
+            Then::Fail,
+            &[FIRST_CONNECT_DURING_STARTUP],
+        ),
+        (
+            "client id in use (326)",
+            Error::ClientIdInUse { client_id: 100 },
+            0.0,
+            Then::Fail,
+            &[CLIENT_ID_IN_USE],
+        ),
+        (
+            "bad address",
+            io(ErrorKind::InvalidInput),
+            0.0,
+            Then::Fail,
+            &["LIBRARY: waiting does not fix it"],
+        ),
+        (
+            "no startup reply in time",
+            io(ErrorKind::TimedOut),
+            0.0,
+            Then::Fail,
+            &[FIRST_CONNECT_DURING_STARTUP],
+        ),
+        (
+            "port refused, wait ends at the budget",
+            io(ErrorKind::ConnectionRefused),
+            9.0,
+            Then::Wait(1.0),
+            &["LIBRARY: the budget bounds when attempts start"],
+        ),
+        (
+            "port refused, last wait cut to the budget",
+            io(ErrorKind::ConnectionRefused),
+            9.5,
+            Then::Wait(0.5),
+            &[
+                DISCLAIMER_WAITING,
+                "LIBRARY: the last attempt starts as the budget ends, and runs to its own limits",
+            ],
+        ),
+        (
+            "port refused, no budget left",
+            io(ErrorKind::ConnectionRefused),
+            10.0,
+            Then::Fail,
+            &["LIBRARY: the budget is spent; the error is the last attempt's"],
+        ),
+        (
+            "paper disclaimer not accepted, no budget left",
+            Error::PaperDisclaimerNotAccepted,
+            10.0,
+            Then::Fail,
+            &[DISCLAIMER_WAITING, "LIBRARY: the budget is spent; the error is the last attempt's"],
+        ),
+    ]
+}
+
+#[test]
+fn connect_retry_retries_startup_refusals_within_the_budget() {
+    use std::time::Duration;
+
+    for (name, error, elapsed, expected, _) in connect_retry_rows() {
+        let shown = format!("{error:?}");
+        let result = ConnectRetry::new(Duration::from_secs_f64(BUDGET_SECS)).delay(error, Duration::from_secs_f64(elapsed));
+        match (result, expected) {
+            (Ok(wait), Then::Wait(secs)) => assert_eq!(wait.as_secs_f64(), secs, "{name}"),
+            // A failure is the attempt's own error.
+            (Err(e), Then::Fail) => assert_eq!(format!("{e:?}"), shown, "{name}"),
+            (got, _) => panic!("{name}: expected {expected:?}, got {got:?}"),
+        }
+    }
+}
+
+#[test]
+fn connect_retry_rows_cite_evidence() {
+    for (name, _, _, _, evidence) in connect_retry_rows() {
+        crate::common::test_utils::spec_evidence::check(name, evidence);
+    }
+}
+
+#[test]
+fn docs_mirror_the_connect_retry_table() {
+    use crate::common::test_utils::spec_evidence;
+
+    let mut table =
+        format!("| Attempt failed with | Seconds since the first attempt (budget {BUDGET_SECS} s) | Then | Evidence |\n| --- | --- | --- | --- |\n");
+    for (name, _, elapsed, then, evidence) in connect_retry_rows() {
+        let then = match then {
+            Then::Wait(secs) => format!("wait {secs} s, try again"),
+            Then::Fail => "fail with the error".to_string(),
+        };
+        table += &format!("| {name} | {elapsed} | {then} | {} |\n", spec_evidence::cell(evidence));
+    }
+    spec_evidence::assert_mirrored("connect retry", &table);
+}
+
+#[test]
+fn connect_retry_paces_like_the_reconnect() {
+    use std::time::Duration;
+
+    let mut retry = ConnectRetry::new(Duration::from_secs(600));
+    let refused = || Error::Io(std::io::Error::from(std::io::ErrorKind::ConnectionRefused));
+    let delays: Vec<u64> = (0..9).map(|_| retry.delay(refused(), Duration::ZERO).unwrap().as_secs()).collect();
+    assert_eq!(delays, [1, 2, 3, 5, 8, 13, 21, 30, 30]);
 }

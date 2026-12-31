@@ -14,6 +14,7 @@
 use std::time::Duration;
 
 use ibapi::contracts::Contract;
+use ibapi::notices::NoticeCategory;
 use ibapi::orders::{order_builder, Action};
 use ibapi::subscriptions::SubscriptionItem;
 use ibapi::Error;
@@ -43,6 +44,7 @@ fn invalid_contract_terminates_with_error() {
                 saw_error = true;
                 break;
             }
+            Ok(SubscriptionItem::Gap(gap)) => panic!("unexpected gap: {gap}"),
             Ok(SubscriptionItem::Notice(notice)) => {
                 println!("notice (ignored for this test): code={} message={}", notice.code, notice.message);
             }
@@ -65,7 +67,7 @@ fn error_frame_routes_at_request_id_floor() {
     let client = connect(&client_id);
 
     let contract = Contract::stock("DOES_NOT_EXIST_XYZ").build();
-    let request = client.contract_details_stream(&contract);
+    let request = client.contract_details(&contract);
     assert!(request.request_id() >= REQUEST_ID_FLOOR, "request id {}", request.request_id());
     let subscription = request.subscribe().expect("subscribe failed");
 
@@ -95,8 +97,10 @@ fn outside_rth_order_subscription_smoke() {
     let subscription = client.place_order(order_id, &contract, &order).expect("place_order failed");
 
     let mut saw_notice = false;
+    let mut rejected = false;
     for item in subscription.timeout_iter(TICK_BUDGET).take(10) {
         match item {
+            Ok(SubscriptionItem::Gap(gap)) => panic!("unexpected gap: {gap}"),
             Ok(SubscriptionItem::Notice(notice)) => {
                 println!("order notice: code={} message={}", notice.code, notice.message);
                 saw_notice = true;
@@ -105,9 +109,20 @@ fn outside_rth_order_subscription_smoke() {
             Ok(SubscriptionItem::Data(_)) => {}
             Err(e) => {
                 println!("order subscription error: {e}");
+                rejected = true;
                 break;
             }
         }
+    }
+
+    // A held order is on no list and outlives the connection, so cancel it here.
+    drop(subscription);
+    if !rejected {
+        let cancel = client.cancel_order(order_id).expect("cancel_order failed");
+        let cancelled = cancel.timeout_iter(TICK_BUDGET).any(
+            |item| matches!(item.expect("cancel refused"), SubscriptionItem::Notice(notice) if notice.category() == NoticeCategory::Cancellation),
+        );
+        assert!(cancelled, "no 202 for held order {order_id}");
     }
 
     if !saw_notice {
@@ -126,11 +141,11 @@ fn notice_stream_receives_global_notices() {
     let client_id = ClientId::get();
     let client = connect(&client_id);
 
-    let stream = client.notice_stream().expect("notice_stream failed");
+    let stream = client.notice_stream();
 
-    let notice = stream.next_timeout(Duration::from_secs(15));
-    if let Some(notice) = notice {
-        println!("received global notice: code={} message={}", notice.code, notice.message);
+    let event = stream.next_timeout(Duration::from_secs(15));
+    if let Some(event) = event {
+        println!("received global notice-stream event: {event}");
     } else {
         eprintln!("no global notice within 15s — quiet session, not a failure");
     }

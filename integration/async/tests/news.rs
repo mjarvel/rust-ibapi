@@ -1,5 +1,6 @@
 use futures::StreamExt;
 use ibapi::contracts::Contract;
+use ibapi::news::AllMessages;
 use ibapi_integration_async::connect;
 use ibapi_test::ClientId;
 
@@ -18,7 +19,7 @@ async fn news_bulletins() {
     let client_id = ClientId::get();
     let client = connect(&client_id).await;
 
-    let mut subscription = client.news_bulletins(true).await.expect("news_bulletins failed");
+    let mut subscription = client.news_bulletins(AllMessages::Yes).await.expect("news_bulletins failed");
 
     // Bulletins may not arrive immediately - just verify subscription was created
     let _item = tokio::time::timeout(tokio::time::Duration::from_secs(3), subscription.next()).await;
@@ -31,14 +32,16 @@ async fn historical_news() {
 
     // Get AAPL contract_id
     let contract = Contract::stock("AAPL").build();
-    let details = client.contract_details(&contract).await.expect("contract_details failed");
+    let details = client.contract_details(&contract).fetch().await.expect("contract_details failed");
     let con_id = details[0].contract.contract_id;
 
-    let end = time::OffsetDateTime::now_utc();
-    let start = end - time::Duration::days(7);
+    let since = time::OffsetDateTime::now_utc() - time::Duration::days(7);
 
     let mut subscription = client
-        .historical_news(con_id, &["BRFG"], start, end, 5)
+        .historical_news(con_id, &["BRFG"])
+        .since(since)
+        .limit(5)
+        .subscribe()
         .await
         .expect("historical_news failed");
 

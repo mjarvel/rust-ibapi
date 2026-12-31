@@ -15,6 +15,7 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use ibapi::contracts::Contract;
+use ibapi::notices::NoticeCategory;
 use ibapi::orders::{order_builder, Action};
 use ibapi::subscriptions::SubscriptionItem;
 use ibapi_integration_async::connect;
@@ -44,6 +45,7 @@ async fn invalid_contract_terminates_with_error() {
                 saw_error = true;
                 break;
             }
+            Ok(SubscriptionItem::Gap(gap)) => panic!("unexpected gap: {gap}"),
             Ok(SubscriptionItem::Notice(notice)) => {
                 println!("notice (ignored for this test): code={} message={}", notice.code, notice.message);
             }
@@ -70,11 +72,13 @@ async fn outside_rth_order_subscription_smoke() {
     let mut subscription = client.place_order(order_id, &contract, &order).await.expect("place_order failed");
 
     let mut saw_notice = false;
+    let mut rejected = false;
     for _ in 0..10 {
         let Ok(Some(item)) = tokio::time::timeout(TICK_BUDGET, subscription.next()).await else {
             break;
         };
         match item {
+            Ok(SubscriptionItem::Gap(gap)) => panic!("unexpected gap: {gap}"),
             Ok(SubscriptionItem::Notice(notice)) => {
                 println!("order notice: code={} message={}", notice.code, notice.message);
                 saw_notice = true;
@@ -83,9 +87,23 @@ async fn outside_rth_order_subscription_smoke() {
             Ok(SubscriptionItem::Data(_)) => {}
             Err(e) => {
                 println!("order subscription error: {e}");
+                rejected = true;
                 break;
             }
         }
+    }
+
+    // A held order is on no list and outlives the connection, so cancel it here.
+    drop(subscription);
+    if !rejected {
+        let mut cancel = client.cancel_order(order_id).await.expect("cancel_order failed");
+        let mut cancelled = false;
+        while let Some(item) = tokio::time::timeout(TICK_BUDGET, cancel.next()).await.expect("cancel did not end") {
+            if let SubscriptionItem::Notice(notice) = item.expect("cancel refused") {
+                cancelled |= notice.category() == NoticeCategory::Cancellation;
+            }
+        }
+        assert!(cancelled, "no 202 for held order {order_id}");
     }
 
     if !saw_notice {
@@ -104,12 +122,12 @@ async fn notice_stream_receives_global_notices() {
     let client_id = ClientId::get();
     let client = connect(&client_id).await;
 
-    let mut stream = client.notice_stream().expect("notice_stream failed");
+    let mut stream = client.notice_stream();
 
     let notice = tokio::time::timeout(Duration::from_secs(15), stream.next()).await;
     match notice {
-        Ok(Some(notice)) => {
-            println!("received global notice: code={} message={}", notice.code, notice.message);
+        Ok(Some(event)) => {
+            println!("received global notice-stream event: {event}");
         }
         Ok(None) => eprintln!("notice stream closed unexpectedly"),
         Err(_) => eprintln!("no global notice within 15s — quiet session, not a failure"),

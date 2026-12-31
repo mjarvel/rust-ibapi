@@ -1,69 +1,84 @@
 use super::*;
 use crate::common::test_utils::helpers::assert_decimal_parse_error;
-use crate::orders::{ExecutionSide, OrderStatusKind};
+use crate::orders::{ExecutionSide, OrderStatusKind, ShortSaleSlot};
 
 // === parse_required ===
 
 #[test]
 fn parse_required_none_errors_with_label() {
-    let err = parse_required::<OrderStatusKind>(None, "OrderStatus").unwrap_err();
+    let err = parse_required::<OrderStatusKind>(None, "status").unwrap_err();
     match err {
-        Error::Parse(_, _, msg) => assert!(msg.contains("OrderStatus"), "expected label in message, got: {msg}"),
+        Error::Parse { field, reason, .. } => {
+            assert_eq!(field, Some("status"));
+            assert_eq!(reason, "missing");
+        }
         other => panic!("expected Error::Parse, got {other:?}"),
     }
 }
 
 #[test]
 fn parse_required_empty_errors_with_label() {
-    let err = parse_required::<OrderStatusKind>(Some(""), "OrderStatus").unwrap_err();
+    let err = parse_required::<OrderStatusKind>(Some(""), "status").unwrap_err();
     match err {
-        Error::Parse(_, _, msg) => assert!(msg.contains("OrderStatus"), "expected label in message, got: {msg}"),
+        Error::Parse { field, reason, .. } => {
+            assert_eq!(field, Some("status"));
+            assert_eq!(reason, "missing");
+        }
         other => panic!("expected Error::Parse, got {other:?}"),
     }
 }
 
 #[test]
 fn parse_required_valid_round_trips() {
-    let v: OrderStatusKind = parse_required(Some("Submitted"), "OrderStatus").unwrap();
+    let v: OrderStatusKind = parse_required(Some("Submitted"), "status").unwrap();
     assert_eq!(v, OrderStatusKind::Submitted);
 }
 
 #[test]
 fn parse_required_defers_unknown_to_fromstr() {
     // The helper adds no vocabulary policy of its own: a closed enum's
-    // unknown value propagates as the FromStr error. (Open-enum fallback
-    // behavior is owned by the enum and tested beside it — see
-    // order_status_kind_preserves_unknown_wire_status.)
-    assert!(matches!(
-        parse_required::<ExecutionSide>(Some("Garbage"), "side"),
-        Err(Error::Parse(_, _, _))
-    ));
+    // unknown value propagates as the FromStr error, with the field named.
+    // (Open-enum fallback behavior is owned by the enum and tested beside it
+    // — see order_status_kind_preserves_unknown_wire_status.)
+    match parse_required::<ExecutionSide>(Some("Garbage"), "side") {
+        Err(Error::Parse { field, value, .. }) => {
+            assert_eq!(field, Some("side"));
+            assert_eq!(value, "Garbage");
+        }
+        other => panic!("expected Error::Parse, got {other:?}"),
+    }
 }
 
 // === parse_optional ===
 
 #[test]
 fn parse_optional_none_is_ok_none() {
-    let v: Option<OrderStatusKind> = parse_optional(None).unwrap();
+    let v: Option<OrderStatusKind> = parse_optional(None, "status").unwrap();
     assert_eq!(v, None);
 }
 
 #[test]
 fn parse_optional_empty_is_ok_none() {
-    let v: Option<OrderStatusKind> = parse_optional(Some("")).unwrap();
+    let v: Option<OrderStatusKind> = parse_optional(Some(""), "status").unwrap();
     assert_eq!(v, None);
 }
 
 #[test]
 fn parse_optional_valid_round_trips() {
-    let v: Option<OrderStatusKind> = parse_optional(Some("Filled")).unwrap();
+    let v: Option<OrderStatusKind> = parse_optional(Some("Filled"), "status").unwrap();
     assert_eq!(v, Some(OrderStatusKind::Filled));
 }
 
 #[test]
 fn parse_optional_defers_unknown_to_fromstr() {
     // Mirrors parse_required_defers_unknown_to_fromstr.
-    assert!(matches!(parse_optional::<ExecutionSide>(Some("Garbage")), Err(Error::Parse(_, _, _))));
+    match parse_optional::<ExecutionSide>(Some("Garbage"), "side") {
+        Err(Error::Parse { field, value, .. }) => {
+            assert_eq!(field, Some("side"));
+            assert_eq!(value, "Garbage");
+        }
+        other => panic!("expected Error::Parse, got {other:?}"),
+    }
 }
 
 // === parse_optional_decimal ===
@@ -163,7 +178,7 @@ fn parse_decimal_or_zero_passes_values_through() {
 
 #[test]
 fn parse_decimal_or_zero_propagates_parse_error() {
-    assert!(matches!(parse_decimal_or_zero(Some("abc")), Err(Error::Parse(_, _, _))));
+    assert!(matches!(parse_decimal_or_zero(Some("abc")), Err(Error::Parse { .. })));
 }
 
 // === decode_combo_leg end-to-end (docs/rules/testing/exercise-production-code.md) ===
@@ -179,19 +194,19 @@ fn proto_leg(action: Option<&str>) -> proto::ComboLeg {
 
 #[test]
 fn decode_combo_leg_rejects_missing_action() {
-    assert!(matches!(decode_combo_leg(&proto_leg(None)), Err(Error::Parse(_, _, _))));
+    assert!(matches!(decode_combo_leg(&proto_leg(None)), Err(Error::Parse { .. })));
 }
 
 #[test]
 fn decode_combo_leg_rejects_empty_action() {
-    assert!(matches!(decode_combo_leg(&proto_leg(Some(""))), Err(Error::Parse(_, _, _))));
+    assert!(matches!(decode_combo_leg(&proto_leg(Some(""))), Err(Error::Parse { .. })));
 }
 
 #[test]
 fn decode_combo_leg_rejects_unknown_action() {
     // SLONG is the variant LegAction deliberately excludes — guards against
     // a future "let's just reuse Action after all" regression.
-    assert!(matches!(decode_combo_leg(&proto_leg(Some("SLONG"))), Err(Error::Parse(_, _, _))));
+    assert!(matches!(decode_combo_leg(&proto_leg(Some("SLONG"))), Err(Error::Parse { .. })));
 }
 
 #[test]
@@ -222,6 +237,36 @@ fn combo_leg_preserves_unknown_open_close_code() {
     assert_eq!(leg.open_close, ComboLegOpenClose::Unknown(7));
 }
 
+#[test]
+fn combo_leg_short_sale_slot() {
+    // Every case carries a location; only `ThirdParty` and `Unknown` keep it.
+    let cases = [
+        (None, ShortSaleSlot::None),
+        (Some(1), ShortSaleSlot::Broker),
+        (
+            Some(2),
+            ShortSaleSlot::ThirdParty {
+                designated_location: "LOC".into(),
+            },
+        ),
+        (
+            Some(7),
+            ShortSaleSlot::Unknown {
+                slot: 7,
+                designated_location: "LOC".into(),
+            },
+        ),
+    ];
+    for (short_sales_slot, expected) in cases {
+        let proto_leg = proto::ComboLeg {
+            short_sales_slot,
+            designated_location: Some("LOC".into()),
+            ..proto_leg(Some("BUY"))
+        };
+        assert_eq!(decode_combo_leg(&proto_leg).unwrap().short_sale_slot, expected, "{short_sales_slot:?}");
+    }
+}
+
 // === decode_contract surfaces combo-leg errors ===
 
 #[test]
@@ -230,13 +275,13 @@ fn decode_contract_propagates_bad_combo_leg() {
         combo_legs: vec![proto_leg(Some("NOTAVARIANT"))],
         ..stk_contract()
     };
-    assert!(matches!(decode_contract(&proto_contract), Err(Error::Parse(_, _, _))));
+    assert!(matches!(decode_contract(&proto_contract), Err(Error::Parse { .. })));
 }
 
 // === decode_contract sec_type ===
 
 #[test]
-fn decode_contract_reads_missing_or_empty_sec_type_as_other_empty() {
+fn decode_contract_reads_missing_or_empty_sec_type_as_none() {
     // Upstream sets SecType only `if (HasSecType)` and still delivers the
     // frame, so absence is an unset field, not a malformed frame. Requiring it
     // would end every stream carrying a contract (see #840).
@@ -246,7 +291,7 @@ fn decode_contract_reads_missing_or_empty_sec_type_as_other_empty() {
             ..Default::default()
         };
         let contract = decode_contract(&proto_contract).unwrap();
-        assert_eq!(contract.security_type, crate::contracts::SecurityType::Other(String::new()));
+        assert_eq!(contract.security_type, None);
     }
 }
 
@@ -257,11 +302,62 @@ fn decode_contract_preserves_unknown_sec_type() {
         ..Default::default()
     };
     let contract = decode_contract(&proto_contract).unwrap();
-    assert_eq!(contract.security_type, crate::contracts::SecurityType::Other("NOTASECTYPE".into()));
+    assert_eq!(
+        contract.security_type,
+        Some(crate::contracts::SecurityType::Unknown("NOTASECTYPE".into()))
+    );
+}
+
+#[test]
+fn decode_contract_types_last_trade_date_or_contract_month() {
+    use crate::contracts::{ContractMonth, ExpirationDate, Expiry};
+    // Open orders echo the date alone (docs/wire-facts/contracts.md); a shape
+    // not seen yet lands in Unknown instead of failing a streaming frame.
+    let cases = [
+        (None, None),
+        (Some(""), None),
+        (Some("20261218"), Some(Expiry::Date(ExpirationDate::new(2026, 12, 18).unwrap()))),
+        (Some("202612"), Some(Expiry::Month(ContractMonth::new(2026, 12).unwrap()))),
+        (
+            Some("20261218 08:30:00 US/Central"),
+            Some(Expiry::Unknown("20261218 08:30:00 US/Central".into())),
+        ),
+    ];
+    for (raw, expected) in cases {
+        let proto_contract = proto::Contract {
+            last_trade_date_or_contract_month: raw.map(str::to_owned),
+            ..stk_contract()
+        };
+        assert_eq!(
+            decode_contract(&proto_contract).unwrap().last_trade_date_or_contract_month,
+            expected,
+            "{raw:?}"
+        );
+    }
+}
+
+#[test]
+fn decode_contract_reads_absent_or_zero_strike_as_none() {
+    // TWS sends strike 0.0 as a present field on non-option contracts
+    // (docs/wire-facts/contracts.md#strike-on-non-option-contracts).
+    let cases = [
+        (None, None),
+        (Some(0.0), None),
+        (Some(-0.0), None),
+        (Some(150.0), Some(150.0)),
+        (Some(0.5), Some(0.5)),
+    ];
+    for (raw, expected) in cases {
+        let proto_contract = proto::Contract {
+            strike: raw,
+            ..stk_contract()
+        };
+        assert_eq!(decode_contract(&proto_contract).unwrap().strike, expected, "{raw:?}");
+    }
 }
 
 /// A `proto::Contract` carrying a `sec_type`, for tests that are not about the
-/// `Other("")` fallback above.
+/// absent `sec_type` above.
 fn stk_contract() -> proto::Contract {
     proto::Contract {
         sec_type: Some("STK".into()),
@@ -270,6 +366,20 @@ fn stk_contract() -> proto::Contract {
 }
 
 // === decode_contract last_trade_date (#1087) ===
+
+#[test]
+fn decode_contract_keeps_the_multiplier() {
+    // Absent on stocks, bonds, crypto and indexes; MBT and MET send 0.1
+    // (docs/wire-facts/contracts.md#multiplier-is-fractional-mbt-and-met-use-01).
+    // A wire 0 is kept, not read as unset.
+    for multiplier in [None, Some(100.0), Some(50.0), Some(0.1), Some(0.0)] {
+        let proto_contract = proto::Contract {
+            multiplier,
+            ..stk_contract()
+        };
+        assert_eq!(decode_contract(&proto_contract).unwrap().multiplier, multiplier, "{multiplier:?}");
+    }
+}
 
 #[test]
 fn decode_contract_parses_last_trade_date() {

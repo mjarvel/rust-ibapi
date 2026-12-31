@@ -1,6 +1,7 @@
-use crate::accounts::types::{AccountGroup, AccountId, ContractId};
+use crate::accounts::{AccountGroup, AccountId};
 use crate::accounts::{FaDataType, LedgerOnly, ServerLogLevel};
 use crate::common::test_utils::helpers::assert_proto_msg_id;
+use crate::contracts::ContractId;
 use crate::messages::OutgoingMessages;
 use crate::testdata::builders::accounts::{
     cancel_account_summary, cancel_account_updates_multi, cancel_pnl, cancel_pnl_single, request_current_time, request_current_time_in_millis,
@@ -37,12 +38,13 @@ fn encode_request_account_summary_works() {
 #[test]
 fn encode_cancel_account_summary_works() {
     let bytes = super::encode_cancel_account_summary(3000).unwrap();
+    assert_eq!(bytes, b"\0\0\0\x3f1\x003000\0");
     assert_eq!(bytes, cancel_account_summary().request_id(3000).encode_request());
 }
 
 #[test]
 fn encode_request_pnl_works() {
-    use crate::accounts::types::ModelCode;
+    use crate::accounts::ModelCode;
 
     let account = AccountId("DU123".to_string());
     let model = ModelCode("MyModel".to_string());
@@ -85,7 +87,7 @@ fn encode_cancel_pnl_single_works() {
 
 #[test]
 fn encode_request_positions_multi_works() {
-    use crate::accounts::types::ModelCode;
+    use crate::accounts::ModelCode;
 
     let account = AccountId("U1234567".to_string());
     let model_code = ModelCode("TARGET2024".to_string());
@@ -119,8 +121,21 @@ fn encode_request_account_updates_works() {
 
 #[test]
 fn encode_cancel_account_updates_works() {
-    let bytes = super::encode_cancel_account_updates().unwrap();
+    let account = AccountId("DU123".to_string());
+    let bytes = super::encode_cancel_account_updates(Some(&account)).unwrap();
     assert_proto_msg_id(&bytes, OutgoingMessages::RequestAccountData);
+
+    use prost::Message;
+    let req = crate::proto::AccountDataRequest::decode(&bytes[4..]).unwrap();
+    assert_eq!(req.subscribe, Some(false));
+    assert_eq!(req.acct_code.as_deref(), Some("DU123"));
+}
+
+// Fallback only: `account_updates` always sets the context's account, but
+// `cancel_message` takes an optional context.
+#[test]
+fn encode_cancel_account_updates_without_account() {
+    let bytes = super::encode_cancel_account_updates(None).unwrap();
 
     use prost::Message;
     let req = crate::proto::AccountDataRequest::decode(&bytes[4..]).unwrap();
@@ -130,7 +145,7 @@ fn encode_cancel_account_updates_works() {
 
 #[test]
 fn encode_request_account_updates_multi_works() {
-    use crate::accounts::types::ModelCode;
+    use crate::accounts::ModelCode;
 
     let account = AccountId("DU1234567".to_string());
     let model_code = ModelCode("MODEL_X".to_string());

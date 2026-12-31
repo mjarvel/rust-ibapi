@@ -12,8 +12,9 @@ use crate::{client::sync::Client, Error};
 
 use super::common::snapshots::SnapshotBuilder;
 use super::common::{decoders, encoders};
-use super::types::{AccountGroup, AccountId, ContractId, ModelCode};
+use super::types::{AccountGroup, AccountId};
 use super::*;
+use crate::contracts::ContractId;
 
 impl Client {
     /// TWS's current time. TWS is synchronized with the server (not local computer) using NTP and this function will receive the current time in TWS.
@@ -65,6 +66,22 @@ impl Client {
     /// Subscribes to [PositionUpdate]s for all accessible accounts.
     /// All positions sent initially, and then only updates as positions change.
     ///
+    /// Overlapping requests each read their own reply. A request made after a dropped or
+    /// cancelled one first waits for that request's reply, which TWS still sends: a
+    /// `cancelPositions` written right after the request still drew every position and the
+    /// `PositionEnd`. A request-less 2151 (below) or a reconnect clears the wait.
+    ///
+    /// # Errors
+    ///
+    /// The subscription ends with `Err(Error::Notice)` of code
+    /// [`POSITIONS_UNAVAILABLE_CODE`](crate::notices::POSITIONS_UNAVAILABLE_CODE) (2151, "Positions info is
+    /// not available yet.") if TWS answers that before the first `PositionEnd`. TWS sends it during
+    /// an internet outage (after a 1100), about 30 s after the request, and then nothing more for
+    /// it. A new request sent after the 1102 is answered, including on a client whose earlier
+    /// request got 2151. A subscription that already has its `PositionEnd` yields the 2151 as a
+    /// notice and stays open. To bound the wait for `PositionEnd` itself, read with
+    /// [`timeout_iter_data`](crate::subscriptions::sync::Subscription::timeout_iter_data).
+    ///
     /// # Examples
     ///
     /// ```no_run
@@ -76,7 +93,7 @@ impl Client {
     /// for position_response in subscription.iter_data() {
     ///     match position_response? {
     ///         PositionUpdate::Position(position) => println!("{position:?}"),
-    ///         PositionUpdate::PositionEnd => println!("initial set of positions received"),
+    ///         PositionUpdate::End => println!("initial set of positions received"),
     ///     }
     /// }
     /// # Ok::<(), ibapi::Error>(())
@@ -86,12 +103,12 @@ impl Client {
         self.subscription().send_shared(OutgoingMessages::RequestPositions, request)
     }
 
-    /// Subscribes to [PositionUpdateMulti] updates for account and/or model.
-    /// Initially all positions are returned, and then updates are returned for any position changes in real time.
+    /// Subscribes to [PositionUpdateMulti]s, optionally narrowed to one account or model.
+    /// TWS sends the current positions, then updates as positions change.
     ///
-    /// # Arguments
-    /// * `account`    - If an account Id is provided, only the account's positions belonging to the specified model will be delivered.
-    /// * `model_code` - The code of the model's positions we are interested in.
+    /// Returns a builder: set [`account`](PositionsMultiBuilder::account) and
+    /// [`model_code`](PositionsMultiBuilder::model_code), then call
+    /// [`subscribe`](PositionsMultiBuilder::subscribe).
     ///
     /// # Examples
     ///
@@ -99,30 +116,20 @@ impl Client {
     /// use ibapi::client::blocking::Client;
     ///
     /// let client = Client::connect("127.0.0.1:4002", 100).expect("connection failed");
-    ///
-    /// use ibapi::accounts::types::AccountId;
-    ///
-    /// let account = AccountId("U1234567".to_string());
-    /// let subscription = client.positions_multi(Some(&account), None).expect("error requesting positions by model");
+    /// let subscription = client.positions_multi().account("DU1234567").model_code("TARGET2024").subscribe()?;
     /// for position in subscription.iter_data() {
-    ///     match position {
-    ///         Ok(position) => println!("{position:?}"),
-    ///         Err(e) => eprintln!("error: {e}"),
-    ///     }
+    ///     println!("{:?}", position?);
     /// }
+    /// # Ok::<(), ibapi::Error>(())
     /// ```
-    pub fn positions_multi(&self, account: Option<&AccountId>, model_code: Option<&ModelCode>) -> Result<Subscription<PositionUpdateMulti>, Error> {
-        let builder = self.request();
-        let request = encoders::encode_request_positions_multi(builder.request_id(), account, model_code)?;
-
-        builder.send(request)
+    pub fn positions_multi(&self) -> PositionsMultiBuilder<'_, Self> {
+        PositionsMultiBuilder::new(self)
     }
 
-    /// Creates subscription for real time daily PnL and unrealized PnL updates.
+    /// Subscribes to real time daily PnL and unrealized PnL updates for `account`.
     ///
-    /// # Arguments
-    /// * `account`    - account for which to receive PnL updates
-    /// * `model_code` - specify to request PnL updates for a specific model
+    /// Returns a builder: narrow to one model with [`model_code`](PnLBuilder::model_code), then
+    /// call [`subscribe`](PnLBuilder::subscribe).
     ///
     /// # Examples
     ///
@@ -130,29 +137,21 @@ impl Client {
     /// use ibapi::client::blocking::Client;
     ///
     /// let client = Client::connect("127.0.0.1:4002", 100).expect("connection failed");
-    /// use ibapi::accounts::types::AccountId;
-    ///
-    /// let account = AccountId("account id".to_string());
-    /// let subscription = client.pnl(&account, None).expect("error requesting pnl");
+    /// let subscription = client.pnl("DU1234567").subscribe()?;
     /// for pnl in subscription.iter_data() {
-    ///     match pnl {
-    ///         Ok(pnl) => println!("{pnl:?}"),
-    ///         Err(e) => eprintln!("error: {e}"),
-    ///     }
+    ///     println!("{:?}", pnl?);
     /// }
+    /// # Ok::<(), ibapi::Error>(())
     /// ```
-    pub fn pnl(&self, account: &AccountId, model_code: Option<&ModelCode>) -> Result<Subscription<PnL>, Error> {
-        let builder = self.request();
-        let request = encoders::encode_request_pnl(builder.request_id(), account, model_code)?;
-        builder.send(request)
+    pub fn pnl(&self, account: impl Into<AccountId>) -> PnLBuilder<'_, Self> {
+        PnLBuilder::new(self, account)
     }
 
-    /// Requests real time updates for daily PnL of individual positions.
+    /// Subscribes to real time daily PnL for one position: `contract_id` held in `account`.
     ///
-    /// # Arguments
-    /// * `account`     - Account in which position exists
-    /// * `contract_id` - Contract ID of contract to receive daily PnL updates for. Note: does not return response if invalid conId is entered.
-    /// * `model_code`  - Model in which position exists
+    /// Returns a builder: name the model the position is held in with
+    /// [`model_code`](PnLSingleBuilder::model_code), then call
+    /// [`subscribe`](PnLSingleBuilder::subscribe).
     ///
     /// # Examples
     ///
@@ -160,24 +159,14 @@ impl Client {
     /// use ibapi::client::blocking::Client;
     ///
     /// let client = Client::connect("127.0.0.1:4002", 100).expect("connection failed");
-    ///
-    /// use ibapi::accounts::types::{AccountId, ContractId};
-    ///
-    /// let account = AccountId("<account id>".to_string());
-    /// let contract_id = ContractId(1001);
-    ///
-    /// let subscription = client.pnl_single(&account, contract_id, None).expect("error requesting pnl");
+    /// let subscription = client.pnl_single("DU1234567", 265598).subscribe()?; // AAPL
     /// for pnl in subscription.iter_data() {
-    ///     match pnl {
-    ///         Ok(pnl) => println!("{pnl:?}"),
-    ///         Err(e) => eprintln!("error: {e}"),
-    ///     }
+    ///     println!("{:?}", pnl?);
     /// }
+    /// # Ok::<(), ibapi::Error>(())
     /// ```
-    pub fn pnl_single(&self, account: &AccountId, contract_id: ContractId, model_code: Option<&ModelCode>) -> Result<Subscription<PnLSingle>, Error> {
-        let builder = self.request();
-        let request = encoders::encode_request_pnl_single(builder.request_id(), account, contract_id, model_code)?;
-        builder.send(request)
+    pub fn pnl_single(&self, account: impl Into<AccountId>, contract_id: impl Into<ContractId>) -> PnLSingleBuilder<'_, Self> {
+        PnLSingleBuilder::new(self, account, contract_id)
     }
 
     /// Requests a specific account's summary. Subscribes to the account summary as presented in the TWS' Account Summary tab. Data received is specified by using a specific tags value.
@@ -190,6 +179,10 @@ impl Client {
     /// periodically, when a push can resend rows whose values did not change. Dropping the subscription cancels
     /// the request.
     ///
+    /// A connection holds two account summaries at a time; a third draws error 322 until one is
+    /// cancelled (live: 2026-12-27, IB Gateway server 228). Dropping a subscription sends the
+    /// same cancel.
+    ///
     /// # Arguments
     /// * `group` - Set to "All" to return account summary data for all accounts, or set to a specific Advisor Account Group name that has already been created in TWS Global Configuration.
     /// * `tags`  - List of the desired tags.
@@ -199,13 +192,10 @@ impl Client {
     /// ```no_run
     /// use ibapi::client::blocking::Client;
     /// use ibapi::accounts::AccountSummaryTags;
-    /// use ibapi::accounts::types::AccountGroup;
     ///
     /// let client = Client::connect("127.0.0.1:4002", 100).expect("connection failed");
     ///
-    /// let group = AccountGroup("All".to_string());
-    ///
-    /// let subscription = client.account_summary(&group, &[AccountSummaryTags::ACCOUNT_TYPE]).expect("error requesting account summary");
+    /// let subscription = client.account_summary("All", &[AccountSummaryTags::ACCOUNT_TYPE]).expect("error requesting account summary");
     /// for summary in subscription.iter_data() {
     ///     match summary {
     ///         Ok(summary) => println!("{summary:?}"),
@@ -213,9 +203,9 @@ impl Client {
     ///     }
     /// }
     /// ```
-    pub fn account_summary(&self, group: &AccountGroup, tags: &[&str]) -> Result<Subscription<AccountSummaryResult>, Error> {
+    pub fn account_summary(&self, group: impl Into<AccountGroup>, tags: &[&str]) -> Result<Subscription<AccountSummaryResult>, Error> {
         let builder = self.request();
-        let request = encoders::encode_request_account_summary(builder.request_id(), group, tags)?;
+        let request = encoders::encode_request_account_summary(builder.request_id(), &group.into(), tags)?;
         builder.send(request)
     }
 
@@ -247,23 +237,26 @@ impl Client {
     /// ```no_run
     /// use ibapi::client::blocking::Client;
     /// use ibapi::accounts::AccountSummaryTags;
-    /// use ibapi::accounts::types::AccountGroup;
     /// use std::time::Duration;
     ///
     /// let client = Client::connect("127.0.0.1:4002", 100).expect("connection failed");
     ///
-    /// let group = AccountGroup("All".to_string());
     /// let tags = &[AccountSummaryTags::NET_LIQUIDATION];
     ///
     /// let snapshots = client
-    ///     .account_summary_snapshots(&group, tags, Duration::from_secs(1))
+    ///     .account_summary_snapshots("All", tags, Duration::from_secs(1))
     ///     .expect("error requesting account summary");
     /// for snapshot in snapshots {
     ///     let snapshot = snapshot.expect("account summary error");
     ///     println!("{} rows", snapshot.len());
     /// }
     /// ```
-    pub fn account_summary_snapshots(&self, group: &AccountGroup, tags: &[&str], quiet: Duration) -> Result<AccountSummarySnapshots, Error> {
+    pub fn account_summary_snapshots(
+        &self,
+        group: impl Into<AccountGroup>,
+        tags: &[&str],
+        quiet: Duration,
+    ) -> Result<AccountSummarySnapshots, Error> {
         let subscription = self.account_summary(group, tags)?;
 
         Ok(AccountSummarySnapshots {
@@ -282,6 +275,15 @@ impl Client {
     /// subscription to the first has been cancelled or dropped. To stream several
     /// accounts at once, use [`account_updates_multi`](Client::account_updates_multi).
     ///
+    /// A second subscription to the account already streaming sends no request: TWS answers
+    /// a repeated subscribe with nothing. It starts from the values the client holds for the
+    /// stream (the latest TWS sent for each account value and position), then
+    /// [`AccountUpdate::End`] once the initial dump has ended, then live updates. Existing
+    /// subscriptions see nothing new. The copy holds one item per value and position, in the
+    /// order they first arrived, and one [`AccountUpdate::UpdateTime`], the latest. No fresh
+    /// dump is requested, so an unchanged value may date from up to TWS's 3-minute update
+    /// interval ago.
+    ///
     /// # Arguments
     /// * `account` - The account id (i.e. U1234567) for which the information is requested.
     ///
@@ -296,11 +298,7 @@ impl Client {
     ///
     /// let client = Client::connect("127.0.0.1:4002", 100).expect("connection failed");
     ///
-    /// use ibapi::accounts::types::AccountId;
-    ///
-    /// let account = AccountId("U1234567".to_string());
-    ///
-    /// let subscription = client.account_updates(&account).expect("error requesting account updates");
+    /// let subscription = client.account_updates("U1234567").expect("error requesting account updates");
     /// for update in subscription.iter_data() {
     ///     let update = update?;
     ///     println!("{update:?}");
@@ -312,22 +310,28 @@ impl Client {
     /// }
     /// # Ok::<(), ibapi::Error>(())
     /// ```
-    pub fn account_updates(&self, account: &AccountId) -> Result<Subscription<AccountUpdate>, Error> {
+    pub fn account_updates(&self, account: impl Into<AccountId>) -> Result<Subscription<AccountUpdate>, Error> {
+        let account = &account.into();
         let request = encoders::encode_request_account_updates(true, account)?;
         let subscription = self.message_bus.send_account_updates_request(account, &request)?;
-        Ok(Subscription::new(Arc::clone(&self.message_bus), subscription, self.decoder_context()))
+        let context = self.decoder_context().with_account(account.clone());
+        Ok(Subscription::new(Arc::clone(&self.message_bus), subscription, context))
     }
 
     /// Requests account updates for account and/or model.
     ///
     /// Each subscription is routed by its own request id, so several accounts or models can stream at once.
+    /// Per-currency ledger values arrive keyed `$LEDGER-<key>` when the TWS setting is on; see
+    /// [`AccountMultiValue::base_key`].
     ///
     /// # Arguments
-    /// * `account`        - Account values can be requested for a particular account.
-    /// * `model_code`     - Account values can also be requested for a model.
-    /// * `ledger_only`    - Which keys arrive: [`LedgerOnly::Yes`] for only the per-currency
-    ///   `$LEDGER-*` keys, [`LedgerOnly::No`] for those plus the account-level keys
-    ///   (`NetLiquidation`, `BuyingPower`, ...).
+    /// * `ledger_only` - Which keys arrive: [`LedgerOnly::Yes`] for only the per-currency
+    ///   ledger keys, [`LedgerOnly::No`] for those plus the account-level keys
+    ///   (`NetLiquidation`, `BuyingPower`, ...). See [`LedgerOnly`] for the `$LEDGER-` prefix.
+    ///
+    /// Returns a builder: narrow with [`account`](AccountUpdatesMultiBuilder::account) and
+    /// [`model_code`](AccountUpdatesMultiBuilder::model_code), then call
+    /// [`subscribe`](AccountUpdatesMultiBuilder::subscribe).
     ///
     /// # Examples
     ///
@@ -336,12 +340,7 @@ impl Client {
     /// use ibapi::accounts::{AccountUpdateMulti, LedgerOnly};
     ///
     /// let client = Client::connect("127.0.0.1:4002", 100).expect("connection failed");
-    ///
-    /// use ibapi::accounts::types::AccountId;
-    ///
-    /// let account = AccountId("U1234567".to_string());
-    ///
-    /// let subscription = client.account_updates_multi(Some(&account), None, LedgerOnly::No).expect("error requesting account updates multi");
+    /// let subscription = client.account_updates_multi(LedgerOnly::No).account("DU1234567").subscribe()?;
     /// for update in subscription.iter_data() {
     ///     let update = update?;
     ///     println!("{update:?}");
@@ -353,16 +352,8 @@ impl Client {
     /// }
     /// # Ok::<(), ibapi::Error>(())
     /// ```
-    pub fn account_updates_multi(
-        &self,
-        account: Option<&AccountId>,
-        model_code: Option<&ModelCode>,
-        ledger_only: LedgerOnly,
-    ) -> Result<Subscription<AccountUpdateMulti>, Error> {
-        let builder = self.request();
-        let request = encoders::encode_request_account_updates_multi(builder.request_id(), account, model_code, ledger_only)?;
-
-        builder.send(request)
+    pub fn account_updates_multi(&self, ledger_only: LedgerOnly) -> AccountUpdatesMultiBuilder<'_, Self> {
+        AccountUpdatesMultiBuilder::new(self, ledger_only)
     }
 
     /// Fetch the list of accounts accessible to the current user.
@@ -419,6 +410,9 @@ impl Client {
 
     /// Request the configured soft dollar tiers available to the account.
     ///
+    /// # Errors
+    /// [`Error::Timeout`] if TWS hasn't answered within the client's one-shot bound; see [`one_shot_timeout`](crate::client::blocking::ClientBuilder::one_shot_timeout).
+    ///
     /// # Examples
     ///
     /// ```no_run
@@ -440,6 +434,9 @@ impl Client {
     }
 
     /// Request white-branding identity information for the logged-in user.
+    ///
+    /// # Errors
+    /// [`Error::Timeout`] if TWS hasn't answered within the client's one-shot bound; see [`one_shot_timeout`](crate::client::blocking::ClientBuilder::one_shot_timeout).
     ///
     /// # Examples
     ///
@@ -471,10 +468,10 @@ impl Client {
     ///
     /// let client = Client::connect("127.0.0.1:4002", 100).expect("connection failed");
     ///
-    /// let cfg = client.request_fa(FaDataType::Groups).expect("request failed");
+    /// let cfg = client.fa_config(FaDataType::Groups).expect("request failed");
     /// println!("{}", cfg.xml);
     /// ```
-    pub fn request_fa(&self, fa_data_type: FaDataType) -> Result<FaConfig, Error> {
+    pub fn fa_config(&self, fa_data_type: FaDataType) -> Result<FaConfig, Error> {
         request_helpers::blocking::one_shot_shared_matching(
             self,
             OutgoingMessages::RequestFA,
@@ -488,6 +485,9 @@ impl Client {
     /// # Arguments
     /// * `fa_data_type` - which FA dataset to replace.
     /// * `xml`          - the replacement configuration as an XML string.
+    ///
+    /// # Errors
+    /// [`Error::Timeout`] if TWS hasn't answered within the client's one-shot bound; see [`one_shot_timeout`](crate::client::blocking::ClientBuilder::one_shot_timeout).
     ///
     /// # Examples
     ///
@@ -599,6 +599,25 @@ impl std::fmt::Debug for AccountSummarySnapshots {
 impl AccountSummarySnapshots {
     /// Cancels the underlying subscription. Iteration then ends, after a final snapshot of any rows
     /// not yet emitted.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use ibapi::client::blocking::Client;
+    /// use ibapi::accounts::AccountSummaryTags;
+    /// use std::time::Duration;
+    ///
+    /// let client = Client::connect("127.0.0.1:4002", 100).expect("connection failed");
+    /// let mut snapshots = client
+    ///     .account_summary_snapshots("All", &[AccountSummaryTags::NET_LIQUIDATION], Duration::from_secs(1))
+    ///     .expect("error requesting account summary");
+    ///
+    /// // Stop after the first snapshot.
+    /// if let Some(snapshot) = snapshots.next() {
+    ///     println!("{:?}", snapshot.expect("account summary error"));
+    ///     snapshots.cancel();
+    /// }
+    /// ```
     pub fn cancel(&self) {
         self.subscription.cancel();
     }

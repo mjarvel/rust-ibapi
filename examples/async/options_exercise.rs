@@ -10,7 +10,8 @@
 //! ```
 
 use futures::StreamExt;
-use ibapi::contracts::{Contract, OptionRight, SecurityType};
+use ibapi::contracts::{Contract, Expiry, OptionRight, SecurityType};
+use ibapi::orders::PlaceOrder;
 use ibapi::subscriptions::SubscriptionItemStreamExt;
 use ibapi::Client;
 
@@ -32,16 +33,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let chain = smart_chain.ok_or("no SMART option chain for SPY")?;
 
-    let mut expirations = chain.expirations.clone();
-    expirations.sort();
-    let expiration = expirations.first().ok_or("no expirations")?;
+    let expiration = chain.expirations.iter().filter_map(Expiry::date).min().ok_or("no expirations")?;
 
     // The chain's strikes span every expiration. A strike of 0 asks TWS for each strike this
     // expiration lists; take the middle one.
     let mut calls = client
         .contract_details(&Contract::option("SPY", expiration, 0.0, OptionRight::Call))
+        .fetch()
         .await?;
-    calls.sort_by(|a, b| a.contract.strike.total_cmp(&b.contract.strike));
+    calls.sort_by(|a, b| a.contract.strike.unwrap_or_default().total_cmp(&b.contract.strike.unwrap_or_default()));
     let contract = calls.get(calls.len() / 2).ok_or("no listed strikes")?.contract.clone();
     println!("Exercising 1 {} (contract id {})", contract.local_symbol, contract.contract_id);
 
@@ -53,12 +53,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .exercise(1)
         .account(account)
         .override_natural_action() // exercise even if out of the money
-        .submit()
+        .place()
         .await?
         .filter_data();
 
+    // The subscription does not end on its own: the execution on the option is the exercise's
+    // last one.
     while let Some(event) = events.next().await {
         match event {
+            Ok(PlaceOrder::ExecutionData(data)) if data.contract.security_type == contract.security_type => {
+                println!("Exercised: {:?}", data.execution);
+                break;
+            }
             Ok(event) => println!("Response: {event:?}"),
             Err(e) => {
                 eprintln!("error: {e}");

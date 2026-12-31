@@ -9,8 +9,12 @@ use super::common::lock;
 ///
 /// TWS limits the messages an API client may send (IBKR documents 50 per
 /// second, rejecting the excess with error 100 and possibly disconnecting a
-/// session that keeps exceeding it). The library enforces nothing unless a
-/// limiter is installed with `ClientBuilder::rate_limiter`. With one installed,
+/// session that keeps exceeding it). Error 100 arrives on
+/// [`Client::notice_stream`](crate::Client::notice_stream). A paper gateway
+/// set to reject sent one per breach and went on answering requests, then
+/// closed the connection after the third (live: 2026-12-10). The library
+/// enforces nothing unless a limiter is installed with
+/// `ClientBuilder::rate_limiter`. With one installed,
 /// a message over the budget is delayed, never rejected: the sync client
 /// blocks the sending thread, the async client awaits without blocking the
 /// runtime.
@@ -47,7 +51,8 @@ use super::common::lock;
 /// still uses its slot.
 ///
 /// Historical-data pacing (error 162) and market-data lines (error 101) are
-/// separate limits this does not enforce.
+/// separate limits this does not enforce; for historical pacing, see
+/// [`HistoricalPacer`](crate::market_data::historical::HistoricalPacer).
 ///
 /// # Examples
 ///
@@ -82,6 +87,25 @@ pub struct RateLimiter {
 impl RateLimiter {
     /// At most `n` messages in any one-second window. `0` is rejected when
     /// the client connects.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use ibapi::RateLimiter;
+    ///
+    /// // Stay under a limit tighter than the default 50 messages per second.
+    /// let limiter = RateLimiter::per_second(20);
+    /// # #[cfg(feature = "async")]
+    /// # async fn run(limiter: RateLimiter) -> Result<(), ibapi::Error> {
+    /// let client = ibapi::Client::builder()
+    ///     .address("127.0.0.1:4002")
+    ///     .client_id(100)
+    ///     .rate_limiter(limiter)
+    ///     .connect()
+    ///     .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn per_second(n: u32) -> Self {
         Self {
             inner: Arc::new(Mutex::new(Gcra::per_second(n))),

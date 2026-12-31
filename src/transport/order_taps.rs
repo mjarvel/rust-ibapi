@@ -15,6 +15,8 @@ use super::common::{lock, Lease, LeaseRef};
 use crate::client::ids::{OrderId, WireId};
 use crate::messages::{IncomingMessages, Notice, ResponseMessage};
 use crate::orders::common::decode_order_status;
+use crate::orders::OrderStatusKind;
+use crate::subscriptions::Gap;
 use crate::transport::RoutedItem;
 use crate::Error;
 
@@ -106,6 +108,16 @@ enum Latest {
     /// An error TWS sent for the order before any status: it never accepted
     /// the order (e.g. 110, price off the tick), so no status will follow.
     Rejected(Notice),
+    /// A 1104 naming the order: TWS lost its connection to IB and has not
+    /// created it. Replaced by the order's next status or rejection.
+    Pending(Notice),
+    /// An order rejection before any status, for an id below this
+    /// connection's order-id floor. It may refuse a modify of an order placed
+    /// on an earlier connection, which goes on working (321, live
+    /// 2026-11-30), or a new order sent with an unused id below the client's
+    /// highest (103), which TWS never created. `wait_for_fill` looks the order up to tell them apart.
+    /// Replaced by the order's next status or rejection.
+    Unsettled(Notice),
 }
 
 impl Latest {
@@ -113,6 +125,17 @@ impl Latest {
         match self {
             Latest::Status(message) => message.clone().into(),
             Latest::Rejected(notice) => Error::Notice(notice.clone()).into(),
+            Latest::Pending(notice) | Latest::Unsettled(notice) => RoutedItem::Notice(notice.clone()),
+        }
+    }
+
+    /// Whether no later frame can change this: a rejection, or a status
+    /// reporting how the order ended.
+    fn is_final(&self) -> bool {
+        match self {
+            Latest::Status(message) => is_final(message),
+            Latest::Rejected(_) => true,
+            Latest::Pending(_) | Latest::Unsettled(_) => false,
         }
     }
 }
@@ -203,6 +226,13 @@ impl<S: TapSender> OrderTaps<S> {
         sent
     }
 
+    /// Tell the order-update stream the transport reconnected: it survives
+    /// the reconnect, but TWS does not replay what it sent during the outage.
+    /// Status streams have already ended on [`reset`](Self::reset).
+    pub(crate) fn reconnected(&self) {
+        self.send_update(RoutedItem::Gap(Gap::Reconnected));
+    }
+
     /// Remove the order-update stream if `lease` names it and it has gone.
     pub(crate) fn release_updates(&self, lease: &LeaseRef) -> bool {
         let mut state = self.lock();
@@ -267,21 +297,73 @@ impl<S: TapSender> OrderTaps<S> {
     /// order's status streams, which end on it. Only before any status or
     /// earlier rejection: once TWS has sent a status the order exists, and an
     /// error (e.g. a refused modify) leaves it working; its statuses report
-    /// how it ends. Anything else is ignored.
-    pub(crate) fn publish_rejection(&self, id: WireId, item: &RoutedItem) {
+    /// how it ends.
+    ///
+    /// Only for an id at or above `floor`, this connection's `nextValidId`
+    /// from its handshake: no earlier connection used one, so a rejection
+    /// with no status means TWS never created the order. Below it, the
+    /// order may be one this connection hasn't seen a status for, and TWS
+    /// refused a modify of it (321 with no status, live 2026-11-30): the
+    /// rejection is kept as [`Latest::Unsettled`] and sent as a notice, which
+    /// ends no stream.
+    ///
+    /// Only a [`NoticeCategory::OrderRejection`](crate::notices::NoticeCategory::OrderRejection)
+    /// counts, so the stream and [`Notice::category`] give one answer. Any other
+    /// error says nothing settled about the order and is ignored here (it still
+    /// reaches the order's subscriptions): a refused cancel or modify
+    /// ([`NoticeCategory::OrderChangeRejection`](crate::notices::NoticeCategory::OrderChangeRejection))
+    /// changed nothing, so a 10148 or 10147 for an order filled before this
+    /// connection must not end a wait that would find the fill; and an
+    /// uncategorized code (161, 10363) has no recording that shows TWS
+    /// discarding the order. The wait then ends on a status or at its deadline.
+    pub(crate) fn publish_rejection(&self, id: WireId, item: &RoutedItem, floor: OrderId) {
         let (WireId::Order(order_id), RoutedItem::Error(Error::Notice(notice))) = (id, item) else {
             return;
         };
-        let mut state = self.lock();
-        let slot = state.statuses.entry(order_id).or_default();
-        if slot.latest.is_some() {
+        if !notice.is_order_rejection() {
             return;
         }
-        let latest = Latest::Rejected(notice.clone());
+        let mut state = self.lock();
+        let slot = state.statuses.entry(order_id).or_default();
+        // A 1104 doesn't mean TWS has the order: it can still refuse it
+        // (200 after a 1104, live 2026-11-26).
+        if slot
+            .latest
+            .as_ref()
+            .is_some_and(|latest| !matches!(latest, Latest::Pending(_) | Latest::Unsettled(_)))
+        {
+            return;
+        }
+        let latest = if order_id.0 < floor.0 {
+            Latest::Unsettled(notice.clone())
+        } else {
+            Latest::Rejected(notice.clone())
+        };
         slot.streams.retain(|tap| tap.sender.send_item(latest.item(), STATUS));
-        slot.latest = Some(latest);
-        state.recent.push_back(order_id);
-        Self::evict_oldest(&mut state);
+        if slot.latest.replace(latest).is_none() {
+            state.recent.push_back(order_id);
+            Self::evict_oldest(&mut state);
+        }
+    }
+
+    /// Copy a 1104 naming `order_id` to the order's status streams, as a
+    /// notice that ends none of them, and keep it as the order's latest, so a
+    /// stream opened later (a `wait_for_fill` started after the 1104) starts
+    /// with it. It is not kept over a final latest (a rejection, or a status
+    /// reporting how the order ended), and the order's next status or
+    /// rejection replaces it. Streams whose receiver has gone are dropped.
+    pub(crate) fn publish_pending(&self, order_id: OrderId, notice: &Notice) {
+        let mut state = self.lock();
+        let slot = state.statuses.entry(order_id).or_default();
+        let latest = Latest::Pending(notice.clone());
+        slot.streams.retain(|tap| tap.sender.send_item(latest.item(), STATUS));
+        if slot.latest.as_ref().is_some_and(Latest::is_final) {
+            return;
+        }
+        if slot.latest.replace(latest).is_none() {
+            state.recent.push_back(order_id);
+            Self::evict_oldest(&mut state);
+        }
     }
 
     /// Drop the oldest latest statuses past [`LATEST_STATUS_CAPACITY`].
@@ -301,14 +383,15 @@ impl<S: TapSender> OrderTaps<S> {
 
     /// End every status stream with [`Error::ConnectionReset`]. The
     /// order-update stream survives a reconnect, and so do latest statuses
-    /// that cannot change (an order that ended, or a rejection). TWS does not
-    /// replay what happened while disconnected, so any other status may be
-    /// stale and is dropped: a stream opened later starts empty, and
+    /// that cannot change (an order that ended, or a rejection; see
+    /// [`is_final`] for the one ended status it drops). TWS does not
+    /// replay what happened while disconnected, so any other status or 1104
+    /// may be stale and is dropped: a stream opened later starts empty, and
     /// `wait_for_fill` looks the order up (#1031).
     pub(crate) fn reset(&self) {
         let mut state = self.lock();
         for slot in state.statuses.values_mut() {
-            if matches!(&slot.latest, Some(Latest::Status(message)) if !is_final(message)) {
+            if slot.latest.as_ref().is_some_and(|latest| !latest.is_final()) {
                 slot.latest = None;
             }
         }
@@ -341,8 +424,19 @@ impl<S: TapSender> OrderTaps<S> {
 
 /// Whether an `OrderStatus` frame reports how its order ended, so no later
 /// status can change it. One that does not decode is treated as working.
+///
+/// An `ApiCancelled` with perm id 0 is not final here, though the public
+/// `outcome()` counts it as ended: TWS had not acknowledged the order, and it
+/// can still work it afterwards (live 2026-12-28, #1631). So `reset` drops it,
+/// and `publish_pending` lets a 1104 replace it. After a reset `wait_for_fill`
+/// looks the order up instead of returning `Ended` for one that may be
+/// working; the cost is that an order that is dead, and in neither reply,
+/// waits out its timeout.
 fn is_final(message: &ResponseMessage) -> bool {
-    decode_order_status(message).is_ok_and(|status| status.outcome().is_some())
+    decode_order_status(message).is_ok_and(|status| {
+        let unacknowledged_cancel = status.status == OrderStatusKind::ApiCancelled && status.perm_id == 0;
+        status.outcome().is_some() && !unacknowledged_cancel
+    })
 }
 
 #[cfg(test)]

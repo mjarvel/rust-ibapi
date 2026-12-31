@@ -42,6 +42,7 @@ fn report(ids: &BracketOrderIds, outcomes: &[OrderOutcome; 3]) {
             OrderOutcome::TimedOut(Some(status)) => format!("timed out, still {}", status.status),
             OrderOutcome::TimedOut(None) => "timed out, no status seen".to_string(),
             OrderOutcome::Rejected(notice) => format!("rejected: {notice}"),
+            OrderOutcome::PendingCreation(notice) => format!("not created yet: {notice}"),
         };
         println!("  {leg} {order_id}: {state}");
     }
@@ -67,7 +68,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     report(&ids, &wait_for_bracket(&client, &ids, Duration::from_secs(5)).await?);
 
     // Held so its route stays open; the waits below get their own copy of each status.
-    let _cancellation = client.cancel_order(ids.parent, "").await?;
+    let _cancellation = client.cancel_order(ids.parent).await?;
     println!("entry cancelled");
     report(&ids, &wait_for_bracket(&client, &ids, Duration::from_secs(10)).await?);
 

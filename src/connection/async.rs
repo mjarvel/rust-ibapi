@@ -2,31 +2,36 @@
 
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use log::{debug, info};
 use tokio::sync::{broadcast, Mutex};
 
 use super::common::{
-    parse_handshake_ack, parse_raw_message, require_protobuf_support, AccountInfo, ConnectionConfig, ConnectionHandler, ConnectionProtocol,
-    StartupCallback, StartupHandshakeContext, MAX_ACCOUNT_INFO_ATTEMPTS,
+    parse_handshake_ack, parse_raw_message, require_protobuf_support, startup_stall_error, AccountInfo, ConnectRetry, ConnectionConfig,
+    ConnectionHandler, ConnectionProtocol, StartupCallback, StartupHandshakeContext, MAX_ACCOUNT_INFO_ATTEMPTS, STARTUP_STALL,
 };
 use super::ConnectionMetadata;
 use crate::errors::Error;
-use crate::messages::{encode_raw_length, Notice, ResponseMessage};
-use crate::transport::common::{FibonacciBackoff, MAX_RECONNECT_ATTEMPTS};
-use crate::transport::r#async::{AsyncStream, AsyncTcpSocket, NoticeBroadcaster, ShutdownSignal};
+use crate::messages::{encode_raw_length, ResponseMessage};
+use crate::notices::NoticeEvent;
+use crate::transport::common::{FibonacciBackoff, MAX_RECONNECT_ATTEMPTS, RECONNECT_BACKOFF_MAX_SECS};
+use crate::transport::r#async::{AsyncSocket, AsyncStream, NoticeBroadcaster, ShutdownSignal};
 use crate::transport::recorder::MessageRecorder;
 
 type Response = Result<ResponseMessage, Error>;
 
 /// Asynchronous connection to TWS, generic over the underlying `AsyncStream`.
-/// The default `AsyncTcpSocket` is the production wiring; tests can substitute
+/// The default `AsyncSocket` is the production wiring; tests can substitute
 /// an in-memory stream to drive the bus deterministically.
-pub struct AsyncConnection<S: AsyncStream = AsyncTcpSocket> {
+pub struct AsyncConnection<S: AsyncStream = AsyncSocket> {
     pub(crate) client_id: i32,
     pub(crate) socket: S,
     pub(crate) connection_metadata: Mutex<ConnectionMetadata>,
     pub(crate) server_version_cache: AtomicI32,
+    /// [`order_id_floor`](Self::order_id_floor), lock-free: the dispatcher
+    /// reads it for each order error.
+    order_id_floor_cache: AtomicI32,
     pub(crate) recorder: MessageRecorder,
     pub(crate) connection_handler: ConnectionHandler,
     /// Optional typed-message callback supplied via [`ClientBuilder::startup_callback`].
@@ -58,19 +63,44 @@ impl<S: AsyncStream> std::fmt::Debug for AsyncConnection<S> {
     }
 }
 
-impl AsyncConnection<AsyncTcpSocket> {
-    /// Open the socket and run the TWS handshake. Settings come from the
+impl AsyncConnection<AsyncSocket> {
+    /// Open the stream and run the TWS handshake. Settings come from the
     /// builder's validated `ConnectionConfig`.
     ///
     /// `notice_sender` is shared with any pre-bound `NoticeStream`; the builder
     /// allocates the broadcast channel before calling here. Persists across
     /// reconnects.
-    pub(crate) async fn connect(config: ConnectionConfig, notice_sender: broadcast::Sender<Notice>) -> Result<Self, Error> {
-        let socket = AsyncTcpSocket::connect(&config.address, config.tcp_no_delay).await?;
+    pub(crate) async fn connect(config: ConnectionConfig, notice_sender: broadcast::Sender<NoticeEvent>) -> Result<Self, Error> {
+        let socket = AsyncSocket::connect(config.endpoint.into_connector()?).await?;
         let mut connection = Self::with_socket(socket, config.client_id, config.startup_callback, notice_sender);
         connection.max_reconnect_attempts = config.max_reconnect_attempts;
         connection.establish_connection().await?;
         Ok(connection)
+    }
+
+    /// [`connect`](Self::connect), tried again while TWS turns it away as it
+    /// does while starting up, with attempts starting for up to `retry_for`;
+    /// see [`ConnectRetry`]. Each attempt runs to its own limits.
+    pub(crate) async fn connect_retrying(
+        config: ConnectionConfig,
+        notice_sender: broadcast::Sender<NoticeEvent>,
+        retry_for: Option<Duration>,
+    ) -> Result<Self, Error> {
+        let Some(budget) = retry_for else {
+            return Self::connect(config, notice_sender).await;
+        };
+        let started = tokio::time::Instant::now();
+        let mut retry = ConnectRetry::new(budget);
+        loop {
+            let error = match Self::connect(config.clone(), notice_sender.clone()).await {
+                Ok(connection) => return Ok(connection),
+                Err(e) => e,
+            };
+            let message = error.to_string();
+            let delay = retry.delay(error, started.elapsed())?;
+            info!("connect failed: {message}; retrying in {delay:?}");
+            tokio::time::sleep(delay).await;
+        }
     }
 }
 
@@ -79,7 +109,7 @@ impl<S: AsyncStream> AsyncConnection<S> {
         socket: S,
         client_id: i32,
         startup_callback: Option<StartupCallback>,
-        notice_sender: broadcast::Sender<Notice>,
+        notice_sender: broadcast::Sender<NoticeEvent>,
     ) -> Self {
         Self {
             client_id,
@@ -89,6 +119,7 @@ impl<S: AsyncStream> AsyncConnection<S> {
                 ..Default::default()
             }),
             server_version_cache: AtomicI32::new(0),
+            order_id_floor_cache: AtomicI32::new(0),
             recorder: MessageRecorder::from_env(),
             connection_handler: ConnectionHandler::default(),
             startup_callback,
@@ -137,6 +168,14 @@ impl<S: AsyncStream> AsyncConnection<S> {
         metadata
     }
 
+    /// This connection's order-id floor: the `nextValidId` its handshake read.
+    /// No earlier connection with this client id used an id at or above it
+    /// (live 2026-11-30, Gateway 226); an exercise's id can repeat after a
+    /// disconnect (live 2026-11-13, TWS 223).
+    pub(crate) fn order_id_floor(&self) -> i32 {
+        self.order_id_floor_cache.load(Ordering::Acquire)
+    }
+
     /// Get the server version (lock-free; cached after handshake)
     pub(crate) fn server_version(&self) -> i32 {
         self.server_version_cache.load(Ordering::Acquire)
@@ -152,11 +191,12 @@ impl<S: AsyncStream> AsyncConnection<S> {
     /// hold the dropped session's client id until it notices that socket is
     /// dead (live: 326 on each attempt until then, then a clean reconnect).
     ///
-    /// Returns [`Error::Shutdown`] once shutdown is requested. The backoff
-    /// wait ends immediately on the request; a connect already in flight is
-    /// not interrupted, so the check runs again as soon as it returns.
+    /// Returns [`Error::Shutdown`] once shutdown is requested. The request
+    /// ends the backoff wait and a connect in flight alike: a caller's
+    /// connector has no OS connect timeout behind it, so a dropped client
+    /// must not leave the dispatcher parked inside one.
     pub async fn reconnect(&self) -> Result<(), Error> {
-        let mut backoff = FibonacciBackoff::new(30);
+        let mut backoff = FibonacciBackoff::new(RECONNECT_BACKOFF_MAX_SECS);
         let mut last_error = None;
 
         let mut attempt: u32 = 0;
@@ -179,7 +219,12 @@ impl<S: AsyncStream> AsyncConnection<S> {
                 return Err(Error::Shutdown);
             }
 
-            match self.socket.reconnect().await {
+            let reconnected = tokio::select! {
+                biased;
+                () = self.shutdown.wait() => return Err(Error::Shutdown),
+                reconnected = self.socket.reconnect() => reconnected,
+            };
+            match reconnected {
                 Ok(_) => {
                     self.reset_connection_metadata().await;
                     match self.establish_connection().await {
@@ -215,6 +260,8 @@ impl<S: AsyncStream> AsyncConnection<S> {
 
     /// Establish connection to TWS
     pub(crate) async fn establish_connection(&self) -> Result<(), Error> {
+        // The socket is open: the session begins before the handshake's notices.
+        self.notice_broadcaster.link.transport_up();
         self.handshake().await?;
         require_protobuf_support(self.server_version())?;
         self.start_api().await?;
@@ -240,20 +287,41 @@ impl<S: AsyncStream> AsyncConnection<S> {
 
     /// Write a protobuf message to the connection
     pub(crate) async fn write_message(&self, data: &[u8]) -> Result<(), Error> {
+        self.write_message_tracked(data, &std::sync::atomic::AtomicBool::new(false)).await
+    }
+
+    /// [`write_message`](Self::write_message) that sets `started` once any
+    /// byte of the frame reaches the writer.
+    pub(crate) async fn write_message_tracked(&self, data: &[u8], started: &std::sync::atomic::AtomicBool) -> Result<(), Error> {
         self.recorder.record_request(data);
         debug!("-> {:?}", data);
-
-        self.write_raw(data).await
+        self.socket.write_all_tracked(&encode_raw_length(data), started).await
     }
 
     /// Read a message from the connection
     pub(crate) async fn read_message(&self) -> Response {
-        let data = self.socket.read_message().await?;
+        self.decode_frame(&self.socket.read_message().await?)
+    }
 
-        let message = parse_raw_message(&data)?;
+    fn decode_frame(&self, data: &[u8]) -> Response {
+        let message = parse_raw_message(data)?;
         self.recorder.record_response(&message);
 
         Ok(message)
+    }
+
+    /// Read one startup frame body, giving up with `TimedOut` after
+    /// [`STARTUP_STALL`] without it: a gateway that accepts the TCP connection
+    /// but never answers must not hang connect, or a reconnect's retry loop.
+    ///
+    /// The timeout can cancel the read mid-frame, leaving the stream out of
+    /// sync, so callers must discard the socket on `Err`: `connect` drops the
+    /// connection and `reconnect` dials a fresh socket for its next attempt.
+    async fn read_startup_frame(&self) -> Result<Vec<u8>, Error> {
+        match tokio::time::timeout(STARTUP_STALL, self.socket.read_message()).await {
+            Ok(result) => result,
+            Err(_elapsed) => Err(startup_stall_error()),
+        }
     }
 
     /// Write raw bytes with a length prefix
@@ -270,7 +338,7 @@ impl<S: AsyncStream> AsyncConnection<S> {
 
         self.socket.write_all(&handshake).await?;
 
-        let ack = parse_handshake_ack(&self.connection_handler, self.socket.read_message().await)?;
+        let ack = parse_handshake_ack(&self.connection_handler, self.read_startup_frame().await)?;
 
         let mut connection_metadata = self.connection_metadata.lock().await;
         self.server_version_cache.store(ack.server_version, Ordering::Release);
@@ -293,7 +361,7 @@ impl<S: AsyncStream> AsyncConnection<S> {
         let mut attempts = 0;
         let ctx = self.handshake_context();
         loop {
-            let message = self.read_message().await?;
+            let message = self.decode_frame(&self.read_startup_frame().await?)?;
             let info = self.connection_handler.parse_account_info(&message, &ctx)?;
 
             attempts += 1;
@@ -302,7 +370,9 @@ impl<S: AsyncStream> AsyncConnection<S> {
             }
         }
 
-        self.connection_metadata.lock().await.apply_account_info(account_info);
+        let mut metadata = self.connection_metadata.lock().await;
+        metadata.apply_account_info(account_info);
+        self.order_id_floor_cache.store(metadata.next_order_id, Ordering::Release);
 
         Ok(())
     }

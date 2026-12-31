@@ -2,37 +2,44 @@
 //! It provides functionality for routing requests from the Client to TWS,
 //! and responses from TWS back to the Client.
 
-use std::collections::{hash_map, HashMap, HashSet};
+use std::collections::HashSet;
+use std::fmt::{Debug, Display};
 use std::io::prelude::*;
+use std::io::BufReader;
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, TryLockError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crossbeam::channel::{self, Receiver, Sender};
 use log::{debug, error, info, trace, warn};
 
-use crate::accounts::types::AccountId;
-use crate::client::handshake_state::HandshakeState;
+use crate::accounts::AccountId;
 use crate::client::ids::{OrderId, RequestId, WireId};
+use crate::client::server_assigned::ServerAssigned;
+use crate::connection::common::STARTUP_STALL;
 use crate::connection::sync::Connection;
 
-use super::common::{lock, log_orphan, read_lock, report_unroutable_frame, validate_frame_length, write_lock, Lease, LeaseRef};
+use super::account_snapshot::AccountSnapshot;
+use super::common::{lock, log_orphan, report_unroutable_frame, validate_frame_length, write_lock, Lease, LeaseRef, LiveExecutions};
+use super::link_state::{LinkState, LinkWatch, RestoredOutages};
 use super::order_taps::{NewTap, OrderTaps};
 use super::rate_limiter::RateLimiter;
 use super::raw_capture::RawFrameTap;
+use super::route_table::{Registration, RouteTable, WriteState};
 use super::routing::{
-    classify_error, determine_routing, is_foreign, order_routing_strategy, order_update_notice, DecodedError, ErrorDisposition, OrderRoutingStrategy,
-    RoutingDecision,
+    classify_error, determine_routing, is_foreign, listed_foreign_order, order_routing_strategy, order_update_notice, DecodedError, ErrorDisposition,
+    OrderRoutingStrategy, RoutingDecision,
 };
 use super::{
-    Admit, BoundState, BufferBound, InternalSubscription, MessageBus, Response, RoutedItem, SharedCounts, SharedTicket, Signal, SubscriptionBuilder,
+    Admit, BoundState, BufferBound, InternalSubscription, MessageBus, ReplySkip, Response, RoutedItem, SharedCounts, SharedTicket, Signal,
+    SubscriptionBuilder, UnansweredReplies,
 };
-use crate::messages::{
-    is_cancel_frame, shared_channel_configuration, transport_reconnect_notice, IncomingMessages, Notice, OutgoingMessages, ResponseMessage,
-};
+use crate::messages::{is_cancel_frame, shared_channel_configuration, IncomingMessages, OutgoingMessages, ResponseMessage};
+use crate::notices::NoticeEvent;
 use crate::subscriptions::notice_stream::sync_impl::NoticeStream;
+use crate::subscriptions::Gap;
 use crate::Error;
 
 const TWS_READ_TIMEOUT: Duration = Duration::from_secs(1);
@@ -46,11 +53,6 @@ const MID_FRAME_STALL: Duration = Duration::from_secs(30);
 /// than reading a clock.
 const MID_FRAME_TIMEOUT_LIMIT: u32 = (MID_FRAME_STALL.as_millis() / TWS_READ_TIMEOUT.as_millis()) as u32;
 const _: () = assert!(MID_FRAME_TIMEOUT_LIMIT > 0, "MID_FRAME_STALL must exceed TWS_READ_TIMEOUT");
-
-/// How long connect waits for each startup frame (handshake ack, account
-/// info) before giving up. A loaded gateway can take longer than one read
-/// timeout to answer.
-const STARTUP_STALL: Duration = Duration::from_secs(30);
 
 /// [`STARTUP_STALL`] in read timeouts, counted like [`MID_FRAME_TIMEOUT_LIMIT`].
 pub(crate) const STARTUP_TIMEOUT_LIMIT: u32 = (STARTUP_STALL.as_millis() / TWS_READ_TIMEOUT.as_millis()) as u32;
@@ -86,12 +88,55 @@ struct SharedSubscriber {
     responses: &'static [IncomingMessages],
     sender: Sender<RoutedItem>,
     lease: LeaseRef,
+    // The earlier replies this subscription passes over; see `UnansweredReplies`.
+    skip: ReplySkip,
 }
 
 impl SharedSubscriber {
     fn receives(&self, message_type: IncomingMessages) -> bool {
         self.responses.contains(&message_type)
     }
+
+    // Queues `item`; `false` when the queue is gone (its handle was dropped
+    // and the cleanup signal has not been processed yet), so the caller
+    // removes this registration.
+    fn deliver(&self, item: RoutedItem) -> bool {
+        match self.sender.send(item) {
+            Ok(()) => {
+                warn_if_backlogged(format_args!("shared channel for {:?}", self.request), self.sender.len());
+                true
+            }
+            Err(_) => {
+                debug!("shared subscription {:?} dropped: removed", self.request);
+                false
+            }
+        }
+    }
+}
+
+// The live subscriptions and the replies outstanding ahead of a new one,
+// under one lock: a new subscription's skip count and the end markers the
+// dispatcher delivers to it then agree.
+#[derive(Debug, Default)]
+struct SharedSubscribers {
+    live: Vec<SharedSubscriber>,
+    unanswered: UnansweredReplies,
+    // The live account-updates stream's latest frames, recorded under the
+    // lock that delivers them, so a seeded subscription neither misses nor
+    // repeats a frame.
+    account: AccountSnapshot,
+}
+
+// What a new shared subscription does with the account-updates record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Seed {
+    // Not an account-updates subscription.
+    None,
+    // The first subscription to an account: its stream is recorded.
+    StartRecording,
+    // A second subscription to the live account: it writes nothing and
+    // starts from the stream's latest frames.
+    FromStream,
 }
 
 // For requests without an identifier, responses are routed by message type
@@ -108,7 +153,7 @@ struct SharedChannels {
     // Live subscriptions, added in `send_shared_request` and removed by the
     // cleanup thread on cancel or drop or, lazily, when a send finds the
     // queue gone.
-    subscribers: Mutex<Vec<SharedSubscriber>>,
+    subscribers: Mutex<SharedSubscribers>,
     // Live subscriptions per request type; see `SharedCounts`.
     counts: Mutex<SharedCounts>,
 }
@@ -120,111 +165,184 @@ impl SharedChannels {
                 .iter()
                 .flat_map(|mapping| mapping.responses.iter().copied())
                 .collect(),
-            subscribers: Mutex::new(Vec::new()),
+            subscribers: Mutex::new(SharedSubscribers::default()),
             counts: Mutex::new(SharedCounts::default()),
         }
     }
 
-    fn subscribers(&self) -> MutexGuard<'_, Vec<SharedSubscriber>> {
+    fn subscribers(&self) -> MutexGuard<'_, SharedSubscribers> {
         lock(&self.subscribers)
     }
 
-    // Registers `sender` for every response type of `request`. Panics if
-    // `request` has no mapping.
-    fn add(&self, request: OutgoingMessages, sender: Sender<RoutedItem>, lease: LeaseRef) {
+    // Registers `sender` for every response type of `request`, counting the
+    // request as unanswered, and returns its entry in `UnansweredReplies`.
+    // A second account-updates subscription to the live account first gets
+    // the stream's latest frames (`seed`); the first one starts recording
+    // them. Panics if `request` has no mapping.
+    fn add(&self, request: OutgoingMessages, sender: Sender<RoutedItem>, lease: LeaseRef, seed: Seed) -> Option<u64> {
         let responses = shared_channel_configuration::response_types(request)
             .unwrap_or_else(|| panic!("unsupported request message {request:?}. check mapping in messages::shared_channel_configuration"));
-        self.subscribers().push(SharedSubscriber {
+        let mut subscribers = self.subscribers();
+        match seed {
+            Seed::None => {}
+            Seed::StartRecording => subscribers.account.start(),
+            Seed::FromStream => {
+                for frame in subscribers.account.seed() {
+                    // The receiver is held by the caller, so the send succeeds.
+                    let _ = sender.send(frame.into());
+                }
+            }
+        }
+        let skip = subscribers.unanswered.add(request);
+        subscribers.live.push(SharedSubscriber {
             request,
             responses,
             sender,
             lease,
+            skip,
         });
+        skip.reply
     }
 
     // Removes the subscription holding `lease`, if still registered.
     fn remove(&self, lease: &LeaseRef) {
         let mut subscribers = self.subscribers();
-        let before = subscribers.len();
-        subscribers.retain(|subscriber| !subscriber.lease.is(lease));
-        debug!("cleanup shared subscription: removed={}", before != subscribers.len());
+        let before = subscribers.live.len();
+        subscribers.live.retain(|subscriber| !subscriber.lease.is(lease));
+        debug!("cleanup shared subscription: removed={}", before != subscribers.live.len());
     }
 
     fn is_shared_response(&self, message_type: IncomingMessages) -> bool {
         self.response_types.contains(&message_type)
     }
 
-    // Runs `write` for a new subscription of `message_type` and counts it on
-    // success. The lock spans the write so the count and the wire agree.
-    // `account` is the account-updates account, checked before the write.
+    // Registers `sender` for a new subscription of `message_type`, runs
+    // `write` and counts the subscription on success. The lock spans the
+    // write so the count and the wire agree, and the registration comes
+    // under it, before the write, so no response can arrive ahead of it and
+    // unanswered requests are counted in wire order. `account` is the
+    // account-updates account, checked before anything is registered. A
+    // second subscription to the live account writes nothing: TWS answers a
+    // repeated subscribe with nothing, so it starts from the stream's latest
+    // frames instead.
     fn subscribe(
         &self,
         message_type: OutgoingMessages,
         account: Option<&AccountId>,
+        sender: Sender<RoutedItem>,
+        lease: LeaseRef,
         write: impl FnOnce() -> Result<(), Error>,
     ) -> Result<SharedTicket, Error> {
         let mut counts = lock(&self.counts);
         counts.check_account_updates(account)?;
-        write()?;
-        Ok(counts.subscribe(message_type, account))
+        let seed = match account {
+            Some(account) if counts.is_account_updates_live(account) => Seed::FromStream,
+            Some(_) => Seed::StartRecording,
+            None => Seed::None,
+        };
+        let reply = self.add(message_type, sender, lease.clone(), seed);
+        let written = if seed == Seed::FromStream { Ok(()) } else { write() };
+        if let Err(e) = written {
+            self.remove(&lease);
+            let mut subscribers = self.subscribers();
+            subscribers.unanswered.withdraw(message_type);
+            if seed == Seed::StartRecording {
+                subscribers.account.stop();
+            }
+            return Err(e);
+        }
+        let mut subscribers = self.subscribers();
+        if let Some(ahead) = subscribers.unanswered.written(message_type, reply) {
+            // End markers seen during the write counted the skip down; a
+            // refusal meanwhile retired replies without one.
+            if let Some(subscriber) = subscribers.live.iter_mut().find(|subscriber| subscriber.lease.is(&lease)) {
+                subscriber.skip.remaining = ahead;
+            }
+        }
+        drop(subscribers);
+        Ok(counts.subscribe(message_type, account, reply))
     }
 
     // Uncounts `ticket`'s subscription; runs `write` (the cancel) only when
-    // `SharedCounts::unsubscribe` says so.
+    // `SharedCounts::unsubscribe` says so. The request's reply stays counted:
+    // TWS still sends it after the cancel.
     fn unsubscribe(&self, ticket: SharedTicket, write: impl FnOnce() -> Result<(), Error>) -> Result<(), Error> {
         let mut counts = lock(&self.counts);
-        if counts.unsubscribe(ticket) {
-            write()
-        } else {
-            Ok(())
+        self.subscribers().unanswered.abandon(ticket);
+        if !counts.unsubscribe(ticket) {
+            return Ok(());
         }
+        if ticket.message_type == OutgoingMessages::RequestAccountData {
+            self.subscribers().account.stop();
+        }
+        write()
+    }
+
+    // Delivers `item()`, a request-less refusal of `request`, to every live
+    // subscription of `request` and retires the replies it refuses (see
+    // `UnansweredReplies::refused`), under one lock: a subscription made
+    // meanwhile neither gets the refusal nor loses its reply to it.
+    fn refuse<I: Fn() -> RoutedItem>(&self, request: OutgoingMessages, item: I) {
+        let mut subscribers = self.subscribers();
+        let SharedSubscribers { live, unanswered, .. } = &mut *subscribers;
+        // A subscription whose request is still being written is not
+        // refused: the refusal answers an earlier request.
+        live.retain(|subscriber| {
+            subscriber.request != request || !unanswered.is_written(request, subscriber.skip.reply) || subscriber.deliver(item())
+        });
+        unanswered.refused(request);
     }
 
     // Every live shared subscription has just been failed: start a new
     // generation so their later drops cannot touch the next session's counts.
     fn reset_counts(&self) {
         lock(&self.counts).reset();
+        let mut subscribers = self.subscribers();
+        subscribers.unanswered.clear();
+        subscribers.account.stop();
     }
 
     // Sends `item()` to every subscriber selected by `filter`; returns how
-    // many were selected. A send fails only when the subscriber's queue is
-    // gone (its handle was dropped and the cleanup signal has not been
-    // processed yet); it is removed here.
+    // many were selected. A subscriber whose queue is gone is removed here.
     fn send_to<F, I>(&self, filter: F, item: I) -> usize
     where
         F: Fn(&SharedSubscriber) -> bool,
         I: Fn() -> RoutedItem,
     {
         let mut selected = 0;
-        self.subscribers().retain(|subscriber| {
+        self.subscribers().live.retain(|subscriber| {
             if !filter(subscriber) {
                 return true;
             }
             selected += 1;
-            match subscriber.sender.send(item()) {
-                Ok(()) => {
-                    warn_if_backlogged(format_args!("shared channel for {:?}", subscriber.request), subscriber.sender.len());
-                    true
-                }
-                Err(_) => {
-                    debug!("shared subscription {:?} dropped: removed", subscriber.request);
-                    false
-                }
-            }
+            subscriber.deliver(item())
         });
         selected
     }
 
-    // Deliver `message` to every live subscription registered for its type;
-    // returns whether any was. With none, the frame is dropped: a shared
+    // Deliver `message` to every live subscription registered for its type,
+    // except one still passing over an earlier request's reply. Returns
+    // whether any subscription is registered for the type, delivered to or
+    // not: a frame a subscription passes over is still routed. With none,
+    // the frame is dropped: a shared
     // response nobody asked for (e.g. `OpenOrder` from another client, or
     // after the requester's drop).
     fn send_message(&self, message_type: IncomingMessages, message: &ResponseMessage) -> bool {
-        let delivered = self.send_to(|subscriber| subscriber.receives(message_type), || message.clone().into()) > 0;
-        if !delivered {
+        let mut subscribers = self.subscribers();
+        let mut registered = false;
+        subscribers.live.retain_mut(|subscriber| {
+            if !subscriber.receives(message_type) {
+                return true;
+            }
+            registered = true;
+            subscriber.skip.skips(message_type) || subscriber.deliver(message.clone().into())
+        });
+        subscribers.unanswered.answered(message_type);
+        subscribers.account.record(message_type, message);
+        if !registered {
             trace!("no shared subscription for {message_type:?}: frame dropped");
         }
-        delivered
+        registered
     }
 
     // Deliver `message_fn()` once to every live subscription, then remove
@@ -236,10 +354,10 @@ impl SharedChannels {
         F: Fn() -> RoutedItem,
     {
         let mut subscribers = self.subscribers();
-        for subscriber in subscribers.iter() {
+        for subscriber in subscribers.live.iter() {
             let _ = subscriber.sender.send(message_fn());
         }
-        subscribers.clear();
+        subscribers.live.clear();
     }
 
     // Fail in-flight one-shot requests fast by delivering an error to the
@@ -262,12 +380,15 @@ impl SharedChannels {
 #[derive(Debug)]
 pub(crate) struct NoticeBroadcaster {
     /// `None` once closed.
-    senders: Mutex<Option<Vec<Sender<Notice>>>>,
+    senders: Mutex<Option<Vec<Sender<NoticeEvent>>>>,
+    /// Fed every TWS notice before the fan-out, here; the connection reports
+    /// each socket it opens (`transport_up`), the bus each drop (`transport_lost`).
+    pub(crate) link: LinkWatch,
 }
 
 impl super::common::NoticeSink for NoticeBroadcaster {
-    fn deliver(&self, notice: Notice) {
-        self.broadcast(notice);
+    fn deliver(&self, event: NoticeEvent) {
+        self.broadcast(event);
     }
 }
 
@@ -275,12 +396,13 @@ impl NoticeBroadcaster {
     pub(crate) fn new() -> Self {
         Self {
             senders: Mutex::new(Some(Vec::new())),
+            link: LinkWatch::default(),
         }
     }
 
     /// After `close`, the returned receiver is already at end-of-stream,
     /// like the ones `close` ended.
-    pub(crate) fn subscribe(&self) -> Receiver<Notice> {
+    pub(crate) fn subscribe(&self) -> Receiver<NoticeEvent> {
         let (sender, receiver) = channel::unbounded();
         if let Some(senders) = lock(&self.senders).as_mut() {
             senders.push(sender);
@@ -288,10 +410,14 @@ impl NoticeBroadcaster {
         receiver
     }
 
-    pub(crate) fn broadcast(&self, notice: Notice) {
+    pub(crate) fn broadcast(&self, event: impl Into<NoticeEvent>) {
+        let event = event.into();
+        if let NoticeEvent::Notice(notice) = &event {
+            self.link.observe(notice);
+        }
         if let Some(senders) = lock(&self.senders).as_mut() {
             senders.retain(|s| {
-                let sent = s.send(notice.clone()).is_ok();
+                let sent = s.send(event.clone()).is_ok();
                 if sent {
                     warn_if_backlogged(format_args!("notice stream"), s.len());
                 }
@@ -311,9 +437,13 @@ impl NoticeBroadcaster {
 pub struct TcpMessageBus<S: Stream> {
     connection: Connection<S>,
     handles: Mutex<Vec<JoinHandle<()>>>,
-    requests: SenderHash<RequestId, RoutedItem>,
-    orders: SenderHash<OrderId, RoutedItem>,
-    executions: SenderHash<String, RoutedItem>,
+    requests: SenderHash<RequestId>,
+    orders: SenderHash<OrderId>,
+    /// Order routes aliased under their live executions' ids.
+    executions: SenderHash<String>,
+    /// `executions` request routes aliased under the ids their replies list.
+    requested_executions: SenderHash<String>,
+    live_executions: LiveExecutions,
     shared_channels: SharedChannels,
     signals_send: Sender<Signal>,
     signals_recv: Receiver<Signal>,
@@ -321,11 +451,11 @@ pub struct TcpMessageBus<S: Stream> {
     shutdown_recv: Receiver<()>,
     /// Shared with the connection so a reconnect in progress sees the request.
     shutdown: Arc<ShutdownSignal>,
-    /// The client state a reconnect's handshake refreshes (order-id floor,
-    /// server version). Installed once via [`Self::set_handshake_state`]
-    /// before the dispatcher thread starts; absent in bus-only test fixtures,
-    /// which never reconnect a client.
-    handshake_state: OnceLock<HandshakeState>,
+    /// The client state TWS assigns (order-id floor, server version), refreshed
+    /// by a reconnect's handshake and a listed foreign order. Installed once
+    /// via [`Self::set_server_assigned`] before the dispatcher thread starts; absent in
+    /// bus-only test fixtures, which never reconnect a client.
+    server_assigned: OnceLock<ServerAssigned>,
     /// See [`MessageBus::session_generation`]; bumped in `reset`.
     session_generation: AtomicU64,
     /// Outbound rate limiter, if the client was built with one. Installed
@@ -357,13 +487,15 @@ impl<S: Stream> TcpMessageBus<S> {
             requests: SenderHash::new(),
             orders: SenderHash::new(),
             executions: SenderHash::new(),
+            requested_executions: SenderHash::new(),
+            live_executions: LiveExecutions::default(),
             shared_channels: SharedChannels::new(),
             signals_send,
             signals_recv,
             shutdown_send,
             shutdown_recv,
             shutdown,
-            handshake_state: OnceLock::new(),
+            server_assigned: OnceLock::new(),
             session_generation: AtomicU64::new(0),
             rate_limiter: OnceLock::new(),
             order_taps,
@@ -372,10 +504,11 @@ impl<S: Stream> TcpMessageBus<S> {
         }
     }
 
-    /// Installs the client state a successful reconnect refreshes from its
-    /// handshake. Called exactly once, before the dispatcher thread starts.
-    pub(crate) fn set_handshake_state(&self, state: HandshakeState) {
-        self.handshake_state.set(state).expect("handshake state installed twice");
+    /// Installs the client state TWS assigns (order-id floor, server version),
+    /// which a reconnect's handshake and a listed foreign order refresh. Called
+    /// exactly once, before the dispatcher thread starts.
+    pub(crate) fn set_server_assigned(&self, state: ServerAssigned) {
+        self.server_assigned.set(state).expect("server-assigned state installed twice");
     }
 
     /// Installs the outbound rate limiter. Called at most once, before the
@@ -396,6 +529,8 @@ impl<S: Stream> TcpMessageBus<S> {
         self.shared_channels.fail_all(|| Error::Shutdown.into());
         // Aliases of the routes just failed.
         self.executions.clear();
+        self.requested_executions.clear();
+        self.live_executions.clear();
         self.connection.notice_broadcaster.close();
 
         // Both latch: the connection signal releases every `wait_connected`
@@ -418,7 +553,7 @@ impl<S: Stream> TcpMessageBus<S> {
 
     /// The send gate: every bus-originated write checks here first, and is
     /// refused unless the session is live and not shutting down - with
-    /// `Error::ConnectionReset` while a reconnect may still bring it back,
+    /// `Error::Reconnecting` while a reconnect may still bring it back,
     /// `Error::ConnectionFailed` once the reconnect gave up, and
     /// `Error::Shutdown` after a shutdown, so a caller can tell "wait" from
     /// "stop".
@@ -473,13 +608,38 @@ impl<S: Stream> TcpMessageBus<S> {
     /// progress, whatever the state signal says yet, so the write is refused
     /// as `ensure_connected` would refuse it once the signal catches up.
     fn write_now(&self, message: &[u8]) -> Result<(), Error> {
-        let _session = match self.session.try_read() {
+        self.write_gated(None, None, message)
+    }
+
+    /// [`write_now`](Self::write_now) for a request whose subscription belongs to `session`:
+    /// once a reset has started a later session, the write is refused with
+    /// `Error::Reconnecting`, as a write during the reconnect is. Nothing is written, and the
+    /// reset already ended the subscription, so a request written into the new session would
+    /// stay live at TWS with no subscription to read or cancel it.
+    fn write_in_session(&self, session: u64, socket: Option<super::SocketRequest>, message: &[u8]) -> Result<(), Error> {
+        self.write_gated(Some(session), socket, message)
+    }
+
+    /// The write under the `session` gate. A reset can still move the session on after the
+    /// check, but the new socket is not dialed until the dispatcher holds the gate for write, so
+    /// a write that passed the check reaches only the old session's socket, already severed.
+    fn write_gated(&self, session: Option<u64>, socket: Option<super::SocketRequest>, message: &[u8]) -> Result<(), Error> {
+        let _gate = match self.session.try_read() {
             Ok(guard) => guard,
             // Poison recovery, as `common::lock`: the guard holds nothing.
             Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-            Err(TryLockError::WouldBlock) => return Err(self.ended_reason(Error::ConnectionReset)),
+            Err(TryLockError::WouldBlock) => return Err(self.ended_reason(Error::Reconnecting)),
         };
+        // Both before the session compare, so `ConnectionFailed` and `Shutdown` win over
+        // `Reconnecting`, and so does `SocketReplaced`: a reset moves both counters, and
+        // resending on the same `on_socket` handle cannot clear a replaced socket.
         self.ensure_connected()?;
+        if let Some(socket) = socket {
+            socket.check(&self.connection.notice_broadcaster.link)?;
+        }
+        if session.is_some_and(|session| session != self.session_generation()) {
+            return Err(Error::Reconnecting);
+        }
         self.connection.write_message(message)
     }
 
@@ -487,7 +647,8 @@ impl<S: Stream> TcpMessageBus<S> {
         debug!("reset message bus");
         // Before failing the routes, so a subscription that reads the reset
         // already sees the new generation.
-        self.session_generation.fetch_add(1, Ordering::AcqRel);
+        let session = self.session_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        self.connection.notice_broadcaster.link.transport_lost(session);
 
         self.requests.fail_all(|| Error::ConnectionReset.into());
         self.orders.fail_all(|| Error::ConnectionReset.into());
@@ -495,6 +656,8 @@ impl<S: Stream> TcpMessageBus<S> {
         self.shared_channels.reset_counts();
         // Aliases of the routes just failed.
         self.executions.clear();
+        self.requested_executions.clear();
+        self.live_executions.clear();
         self.order_taps.reset();
     }
 
@@ -513,7 +676,7 @@ impl<S: Stream> TcpMessageBus<S> {
 
     fn clean_request(&self, request_id: RequestId, lease: &LeaseRef) {
         let removed = self.requests.remove_if_same(request_id, lease);
-        let aliases = self.executions.remove_all_same(lease);
+        let aliases = self.requested_executions.remove_all_same(lease);
         debug!(
             "cleanup request_id {request_id}: removed={removed}, aliases={aliases}, requests.len()={}",
             self.requests.len()
@@ -565,12 +728,11 @@ impl<S: Stream> TcpMessageBus<S> {
 
                 // Fail every registered channel before reconnecting, not
                 // after: nothing they wait for can arrive on the dead
-                // session, and the reconnect can run for minutes.
-                self.reset();
-
-                // Fail any write still on the dead connection, so the gate
-                // below need not wait for a peer that stopped reading.
+                // session, and the reconnect can run for minutes. Sever
+                // first: a shared subscribe holds the count lock across its
+                // write, and `reset` waits for that lock.
                 self.connection.socket.sever();
+                self.reset();
 
                 // Waits out writes whose state check passed before the flip
                 // (a write stuck on the dead socket must not delay the
@@ -605,8 +767,8 @@ impl<S: Stream> TcpMessageBus<S> {
                 }
 
                 // Before reporting the session as live; see
-                // `HandshakeState::refresh`.
-                if let Some(state) = self.handshake_state.get() {
+                // `ServerAssigned::refresh`.
+                if let Some(state) = self.server_assigned.get() {
                     state.refresh(&self.connection.connection_metadata());
                 }
 
@@ -620,11 +782,11 @@ impl<S: Stream> TcpMessageBus<S> {
                 // TWS never frames the socket reconnect itself and does not replay
                 // restoration notices on the new connection, so the notice fan-out —
                 // the carrier 1100/1101/1102 arrive on — learns the socket generation
-                // changed from this synthesized notice alone; see
-                // `TRANSPORT_RECONNECT_CODE`. Published after the session is live
+                // changed from this `Gap::Reconnected` alone. Published after the session is live
                 // so a consumer that resubscribes on it lands on the new session,
                 // into maps the reset above can no longer wipe.
-                self.connection.notice_broadcaster.broadcast(transport_reconnect_notice());
+                self.connection.notice_broadcaster.broadcast(Gap::Reconnected);
+                self.order_taps.reconnected();
                 Ok(())
             }
             Err(Error::Shutdown) => {
@@ -692,8 +854,26 @@ impl<S: Stream> TcpMessageBus<S> {
                 self.connection.notice_broadcaster.broadcast(notice);
                 self.shared_channels.fail_one_shot_channels(|| RoutedItem::Error(error.clone()));
             }
+            ErrorDisposition::NoticeAndOrders(notice, orders) => {
+                notice.log();
+                self.send_order_update_item(RoutedItem::Notice(notice.clone()));
+                // An id with no live subscription (dropped, or placed by an
+                // earlier session) has nothing to tell; the broadcast covers it.
+                for order_id in &orders {
+                    self.order_taps.publish_pending(*order_id, &notice);
+                    let _ = self.orders.deliver(order_id, RoutedItem::Notice(notice.clone()));
+                }
+                self.connection.notice_broadcaster.broadcast(notice);
+            }
+            ErrorDisposition::NoticeAndPositions(notice) => {
+                notice.log();
+                self.shared_channels
+                    .refuse(OutgoingMessages::RequestPositions, || RoutedItem::Notice(notice.clone()));
+                self.connection.notice_broadcaster.broadcast(notice);
+            }
             ErrorDisposition::Route(id, item) => {
-                self.order_taps.publish_rejection(id, &item);
+                let floor = OrderId::from(self.connection.order_id_floor());
+                self.order_taps.publish_rejection(id, &item, floor);
                 self.deliver(id, item, sent_to_update_stream);
             }
         }
@@ -741,12 +921,14 @@ impl<S: Stream> TcpMessageBus<S> {
 
     fn process_orders(&self, message: ResponseMessage) {
         let foreign = is_foreign(&message, self.connection.client_id);
-        let strategy = order_routing_strategy(message.message_type(), foreign);
         let message_order_id = message.order_id().map(OrderId::from);
         let message_request_id = message.request_id().and_then(RequestId::from_raw);
+        let strategy = order_routing_strategy(message.message_type(), foreign, message_request_id.is_some());
 
         if !foreign {
             self.order_taps.publish_status(&message);
+        } else if let (Some(state), Some(order_id)) = (self.server_assigned.get(), listed_foreign_order(&message, foreign)) {
+            state.raise_past_listed_order(order_id);
         }
 
         match strategy {
@@ -756,14 +938,27 @@ impl<S: Stream> TcpMessageBus<S> {
             OrderRoutingStrategy::ExecutionData => {
                 let sent_to_update_stream = self.send_order_update(&message);
                 let execution_id = message.execution_id();
-                if let Err(item) = self.deliver_to_order_or_request(message_order_id, message_request_id, message.into(), execution_id.as_ref()) {
+                if let Some(execution_id) = &execution_id {
+                    self.live_executions.insert(execution_id);
+                }
+                let unrouted = match message_order_id {
+                    Some(order_id) => self
+                        .orders
+                        .deliver_aliased(&order_id, message.into(), execution_id.as_ref(), &self.executions),
+                    None => Err(message.into()),
+                };
+                if let Err(item) = unrouted {
                     if !sent_to_update_stream {
                         warn!("could not route message {item:?}");
                     }
                 }
             }
             OrderRoutingStrategy::ExecutionDataEnd => {
-                if let Err(item) = self.deliver_to_order_or_request(message_order_id, message_request_id, message.into(), None) {
+                let unrouted = match message_request_id {
+                    Some(request_id) => self.requests.deliver(&request_id, message.into()),
+                    None => Err(message.into()),
+                };
+                if let Err(item) = unrouted {
                     warn!("could not route message {item:?}");
                 }
             }
@@ -781,16 +976,22 @@ impl<S: Stream> TcpMessageBus<S> {
                 }
             }
             OrderRoutingStrategy::ByExecutionId => {
-                let sent_to_update_stream = self.send_order_update(&message);
-
-                let unrouted = match message.execution_id() {
-                    Some(execution_id) => self.executions.deliver(&execution_id, message.into()),
-                    None => Err(message.into()),
+                let Some(execution_id) = message.execution_id() else {
+                    warn!("commission report without an execution id {message:?}");
+                    return;
                 };
-                if let Err(item) = unrouted {
-                    if !sent_to_update_stream {
-                        warn!("could not route commission report {item:?}");
-                    }
+                // Only the first report for a live fill reaches the live streams;
+                // the copies in `executions` replies reach only the requests.
+                let live_routed = if self.live_executions.take(&execution_id) {
+                    let sent_to_update_stream = self.send_order_update(&message);
+                    let delivered = self.executions.deliver(&execution_id, message.clone().into()).is_ok();
+                    delivered || sent_to_update_stream
+                } else {
+                    false
+                };
+                let requested = self.requested_executions.deliver(&execution_id, message.into()).is_ok();
+                if !live_routed && !requested {
+                    debug!("commission report for an execution nothing awaits: {execution_id}");
                 }
             }
             OrderRoutingStrategy::SharedOnly => {
@@ -798,8 +999,14 @@ impl<S: Stream> TcpMessageBus<S> {
             }
             OrderRoutingStrategy::ByRequestId => {
                 let execution_id = message.execution_id();
-                if let Err(item) = self.deliver_to_order_or_request(None, message_request_id, message.into(), execution_id.as_ref()) {
-                    debug!("another client's execution answers no request: {item:?}");
+                let unrouted = match message_request_id {
+                    Some(request_id) => self
+                        .requests
+                        .deliver_aliased(&request_id, message.into(), execution_id.as_ref(), &self.requested_executions),
+                    None => Err(message.into()),
+                };
+                if let Err(item) = unrouted {
+                    debug!("execution answers no request: {item:?}");
                 }
             }
             OrderRoutingStrategy::Ignore => {}
@@ -811,9 +1018,20 @@ impl<S: Stream> TcpMessageBus<S> {
 
     /// Register `request_id`'s channel, optionally with an unread-item cap,
     /// then write the request.
-    fn open_request(&self, request_id: RequestId, message: &[u8], bound: Option<BufferBound>) -> Result<InternalSubscription, Error> {
-        // Read before the gate: a reset after this read leaves the
-        // subscription in the old session, which is where its request went.
+    fn open_request(
+        &self,
+        request_id: RequestId,
+        message: &[u8],
+        bound: Option<BufferBound>,
+        socket: Option<super::SocketRequest>,
+    ) -> Result<InternalSubscription, Error> {
+        // Throttle before registering, as `send_order_request` does: a reset
+        // during the wait then leaves nothing behind, and the request goes
+        // out on the new session.
+        self.ensure_connected()?;
+        self.throttle(message);
+        // Read before the gate: a reset after this read ends the subscription
+        // with the old session, and `write_in_session` refuses the write.
         let session = self.session_generation();
         self.ensure_connected()?;
 
@@ -822,15 +1040,15 @@ impl<S: Stream> TcpMessageBus<S> {
         let lease_ref = lease.downgrade();
 
         match bound {
-            Some(bound) => self.requests.insert_bounded(request_id, sender.clone(), lease_ref.clone(), bound),
-            None => self.requests.insert(request_id, sender.clone(), lease_ref.clone()),
+            Some(bound) => self.requests.insert(request_id, Entry::bounded(sender.clone(), lease_ref.clone(), bound)),
+            None => self.requests.insert(request_id, Entry::new(sender.clone(), lease_ref.clone())),
         };
 
-        // The gate can close between `ensure_connected` and the write, so take
-        // the registration back out on failure rather than leave a channel no
-        // reset will clear. `remove_if_same` so a newer registration under the
-        // same id survives.
-        if let Err(e) = self.write_message(message) {
+        // The gate can close, or the session move on, between
+        // `ensure_connected` and the write, so take the registration back out
+        // on failure rather than leave a channel no reset will clear.
+        // `remove_if_same` so a newer registration under the same id survives.
+        if let Err(e) = self.write_in_session(session, socket, message) {
             self.requests.remove_if_same(request_id, &lease_ref);
             return Err(e);
         }
@@ -845,26 +1063,6 @@ impl<S: Stream> TcpMessageBus<S> {
             .build();
 
         Ok(subscription)
-    }
-
-    /// Deliver to `order_id`'s route, else `request_id`'s, aliasing the route
-    /// under `execution_id` for the commission report that follows. Hands
-    /// the item back when neither is registered.
-    fn deliver_to_order_or_request(
-        &self,
-        order_id: Option<OrderId>,
-        request_id: Option<RequestId>,
-        item: RoutedItem,
-        execution_id: Option<&String>,
-    ) -> Result<(), RoutedItem> {
-        match order_id {
-            Some(id) => self.orders.deliver_aliased(&id, item, execution_id, &self.executions),
-            None => Err(item),
-        }
-        .or_else(|item| match request_id {
-            Some(id) => self.requests.deliver_aliased(&id, item, execution_id, &self.executions),
-            None => Err(item),
-        })
     }
 
     // Sends an order update message to the order update stream if it exists.
@@ -937,26 +1135,33 @@ impl<S: Stream> TcpMessageBus<S> {
 
     // Registers a subscription of `message_type` and writes its request;
     // `account` for account updates (see `SharedCounts`).
-    fn send_shared(&self, message_type: OutgoingMessages, account: Option<&AccountId>, message: &[u8]) -> Result<InternalSubscription, Error> {
-        // See `open_request`.
+    fn send_shared(
+        &self,
+        message_type: OutgoingMessages,
+        account: Option<&AccountId>,
+        message: &[u8],
+        expected_socket: Option<u64>,
+    ) -> Result<InternalSubscription, Error> {
+        // Read before the throttle, unlike `open_request`: the shared counts
+        // are per session, so a reset during the wait refuses the request
+        // with `Reconnecting` rather than send it into the new session.
         let session = self.session_generation();
         self.ensure_connected()?;
 
-        // A queue of its own, registered before the write so no response can
-        // arrive ahead of it. A failed write or a refused account takes the
-        // registration with it.
+        // A queue of its own; `subscribe` registers it before the write, and
+        // a failed write takes the registration with it.
         let (sender, receiver) = channel::unbounded();
         let lease = Lease::new();
-        let lease_ref = lease.downgrade();
-        self.shared_channels.add(message_type, sender.clone(), lease_ref.clone());
         self.throttle(message);
-        let ticket = match self.shared_channels.subscribe(message_type, account, || self.write_now(message)) {
-            Ok(ticket) => ticket,
-            Err(e) => {
-                self.shared_channels.remove(&lease_ref);
-                return Err(e);
-            }
-        };
+        let socket = expected_socket.map(|socket| super::SocketRequest::new(socket, message_type));
+        if socket.is_none() {
+            super::refuse_while_tws_lost(message_type, self.connection.notice_broadcaster.link.tws())?;
+        }
+        let ticket = self
+            .shared_channels
+            .subscribe(message_type, account, sender.clone(), lease.downgrade(), || {
+                self.write_in_session(session, socket, message)
+            })?;
 
         // The lease is the drop signal's identity: `Signal::Shared` removes
         // exactly this registration.
@@ -975,10 +1180,19 @@ impl<S: Stream> TcpMessageBus<S> {
 
 impl<S: Stream> MessageBus for TcpMessageBus<S> {
     fn send_request_capped(&self, request_id: RequestId, message: &[u8], bound: Option<BufferBound>) -> Result<InternalSubscription, Error> {
-        self.open_request(request_id, message, bound)
+        self.open_request(request_id, message, bound, None)
+    }
+
+    fn send_executions_request(&self, request_id: RequestId, message: &[u8], expected_socket: Option<u64>) -> Result<InternalSubscription, Error> {
+        let socket = expected_socket.map(|socket| super::SocketRequest::new(socket, OutgoingMessages::RequestExecutions));
+        self.open_request(request_id, message, None, socket)
     }
 
     fn send_order_request(&self, order_id: OrderId, message: &[u8]) -> Result<InternalSubscription, Error> {
+        // Throttle before registering, so a modify or cancel waiting on the
+        // rate limiter holds no entry on the order id meanwhile.
+        self.ensure_connected()?;
+        self.throttle(message);
         // See `open_request`.
         let session = self.session_generation();
         self.ensure_connected()?;
@@ -987,14 +1201,16 @@ impl<S: Stream> MessageBus for TcpMessageBus<S> {
         let lease = Lease::new();
         let lease_ref = lease.downgrade();
 
-        self.orders.insert(order_id, sender.clone(), lease_ref.clone());
+        self.orders.insert(order_id, Entry::new(sender.clone(), lease_ref.clone()).unwritten());
         debug!("Registered order subscription for order_id={}", order_id);
 
         // See `send_request`: a failed write takes its registration with it.
-        if let Err(e) = self.write_message(message) {
+        if let Err(e) = self.write_in_session(session, None, message) {
             self.orders.remove_if_same(order_id, &lease_ref);
             return Err(e);
         }
+        // Only a written request can be the one an error on the id answers.
+        self.orders.mark_written(&order_id, &lease_ref);
 
         let subscription = SubscriptionBuilder::new()
             .receiver(receiver)
@@ -1048,12 +1264,17 @@ impl<S: Stream> MessageBus for TcpMessageBus<S> {
             .build())
     }
 
-    fn send_shared_request(&self, message_type: OutgoingMessages, message: &[u8]) -> Result<InternalSubscription, Error> {
-        self.send_shared(message_type, None, message)
+    fn send_shared_request_on_socket(
+        &self,
+        message_type: OutgoingMessages,
+        message: &[u8],
+        expected_socket: Option<u64>,
+    ) -> Result<InternalSubscription, Error> {
+        self.send_shared(message_type, None, message, expected_socket)
     }
 
     fn send_account_updates_request(&self, account: &AccountId, message: &[u8]) -> Result<InternalSubscription, Error> {
-        self.send_shared(OutgoingMessages::RequestAccountData, Some(account), message)
+        self.send_shared(OutgoingMessages::RequestAccountData, Some(account), message, None)
     }
 
     fn cancel_shared_subscription(&self, ticket: SharedTicket, message: Option<&[u8]>) -> Result<(), Error> {
@@ -1086,36 +1307,65 @@ impl<S: Stream> MessageBus for TcpMessageBus<S> {
     fn session_generation(&self) -> u64 {
         self.session_generation.load(Ordering::Acquire)
     }
+
+    fn link_state(&self) -> LinkState {
+        self.connection.notice_broadcaster.link.state()
+    }
+
+    fn restored_outages(&self) -> RestoredOutages {
+        self.connection.notice_broadcaster.link.restored_outages()
+    }
 }
 
+/// A registration: the channel, its subscription's lease, plus an unread-item
+/// cap when the request was opened with a `send_request_capped` bound.
 #[derive(Debug)]
-struct Entry<V> {
-    sender: Sender<V>,
-    /// The subscription's lease: which subscription this is, and whether it lives.
+struct Entry {
+    sender: Sender<RoutedItem>,
     lease: LeaseRef,
-    /// The unread-item cap of a route opened with a `send_request_capped` bound.
     bound: Option<BoundState>,
+    state: WriteState,
 }
 
-impl<V> Entry<V> {
-    fn new(sender: Sender<V>, lease: LeaseRef) -> Self {
-        Self { sender, lease, bound: None }
+impl Entry {
+    fn new(sender: Sender<RoutedItem>, lease: LeaseRef) -> Self {
+        Self {
+            sender,
+            lease,
+            bound: None,
+            state: WriteState::default(),
+        }
+    }
+
+    /// Like [`new`](Self::new), with an unread-item cap: see [`BoundState::admit`].
+    fn bounded(sender: Sender<RoutedItem>, lease: LeaseRef, bound: BufferBound) -> Self {
+        Self {
+            bound: Some(BoundState::new(bound)),
+            ..Self::new(sender, lease)
+        }
+    }
+}
+
+impl Registration for Entry {
+    fn lease(&self) -> &LeaseRef {
+        &self.lease
+    }
+
+    fn write_state(&self) -> WriteState {
+        self.state
+    }
+
+    fn write_state_mut(&mut self) -> &mut WriteState {
+        &mut self.state
     }
 
     fn closed(&self) -> bool {
         self.bound.as_ref().is_some_and(BoundState::closed)
     }
 
-    /// An unbounded registration sharing this one's channel and lease.
-    fn alias(&self) -> Self {
-        Self::new(self.sender.clone(), self.lease.clone())
-    }
-}
-
-impl Entry<RoutedItem> {
     /// Send `item`, subject to a bounded route's cap ([`BoundState::admit`]).
     /// Never blocks.
-    fn deliver(&self, id: &impl std::fmt::Debug, item: RoutedItem) {
+    fn deliver(&self, id: &(impl Debug + Display), item: RoutedItem) {
         let item = match &self.bound {
             Some(bound) => match bound.admit(&item, self.sender.len()) {
                 Admit::Deliver => item,
@@ -1135,166 +1385,171 @@ impl Entry<RoutedItem> {
             warn_if_backlogged(format_args!("subscription queue for {id:?}"), self.sender.len());
         }
     }
-}
 
-#[derive(Debug)]
-struct SenderHash<K, V> {
-    senders: RwLock<HashMap<K, Entry<V>>>,
-}
-
-impl<K: std::hash::Hash + Eq + std::fmt::Debug, V: std::fmt::Debug> SenderHash<K, V> {
-    pub fn new() -> Self {
-        Self {
-            senders: RwLock::new(HashMap::new()),
-        }
+    /// A send fails only for a dropped subscription not yet cleaned up, which
+    /// has nobody to tell.
+    fn fail(&self, item: RoutedItem) {
+        let _ = self.sender.send(item);
     }
 
-    fn read(&self) -> RwLockReadGuard<'_, HashMap<K, Entry<V>>> {
-        read_lock(&self.senders)
-    }
-
-    fn write(&self) -> RwLockWriteGuard<'_, HashMap<K, Entry<V>>> {
-        write_lock(&self.senders)
-    }
-
-    #[cfg(test)]
-    pub fn copy_sender(&self, id: K) -> Option<Sender<V>> {
-        self.with_entry(&id, |entry| entry.sender.clone())
-    }
-
-    #[cfg(test)]
-    pub fn lease(&self, id: K) -> Option<LeaseRef> {
-        self.with_entry(&id, |entry| entry.lease.clone())
-    }
-
-    /// Run `f` on `id`'s entry while holding the read lock, so no removal can
-    /// land between the lookup and `f`.
-    #[cfg(test)]
-    fn with_entry<R>(&self, id: &K, f: impl FnOnce(&Entry<V>) -> R) -> Option<R> {
-        let senders = self.read();
-        senders.get(id).map(f)
-    }
-
-    pub fn insert(&self, id: K, sender: Sender<V>, lease: LeaseRef) {
-        self.insert_entry(id, Entry::new(sender, lease));
-    }
-
-    /// Like [`insert`](Self::insert), with an unread-item cap: see [`BoundState::admit`].
-    pub fn insert_bounded(&self, id: K, sender: Sender<V>, lease: LeaseRef, bound: BufferBound) {
-        let entry = Entry {
-            bound: Some(BoundState::new(bound)),
-            ..Entry::new(sender, lease)
-        };
-        self.insert_entry(id, entry);
-    }
-
-    fn insert_entry(&self, id: K, entry: Entry<V>) {
-        self.write().insert(id, entry);
-    }
-
-    /// Remove the entry for `id` only if it holds `lease`. Returns whether an
-    /// entry was removed. Used by signal cleanup so a stale signal cannot
-    /// remove a newer registration under the same key.
-    pub fn remove_if_same(&self, id: K, lease: &LeaseRef) -> bool {
-        match self.write().entry(id) {
-            hash_map::Entry::Occupied(registered) if registered.get().lease.is(lease) => {
-                registered.remove();
-                true
-            }
-            _ => false,
-        }
-    }
-
-    /// Remove every entry holding `lease`. Returns how many were removed.
-    pub fn remove_all_same(&self, lease: &LeaseRef) -> usize {
-        let mut senders = self.write();
-        let before = senders.len();
-        senders.retain(|_, registered| !registered.lease.is(lease));
-        before - senders.len()
-    }
-
-    pub fn contains(&self, id: &K) -> bool {
-        let senders = self.read();
-        senders.contains_key(id)
-    }
-
-    pub fn len(&self) -> usize {
-        let senders = self.read();
-        senders.len()
-    }
-
-    pub fn clear(&self) {
-        let mut senders = self.write();
-        senders.clear();
+    fn alias(&self) -> Self {
+        Self::new(self.sender.clone(), self.lease.clone())
     }
 }
 
-impl<K: std::hash::Hash + Eq + std::fmt::Debug> SenderHash<K, RoutedItem> {
-    /// Deliver `item` to `id`'s route; hands it back when nothing is
-    /// registered under `id`.
-    pub fn deliver(&self, id: &K, item: RoutedItem) -> Result<(), RoutedItem> {
-        self.deliver_then(id, item, |_| {})
+/// Routes keyed by request id, order id, or execution id.
+type SenderHash<K> = RouteTable<K, Entry>;
+
+#[cfg(test)]
+impl<K: std::hash::Hash + Eq + Debug + Display> RouteTable<K, Entry> {
+    fn copy_sender(&self, id: K) -> Option<Sender<RoutedItem>> {
+        self.newest(&id, |entry| entry.sender.clone())
     }
 
-    /// Deliver `item` to `id`'s route, then alias that route under `alias`
-    /// in `aliases` while still holding `id`'s read lock, so a concurrent
-    /// cleanup either removes the registration first (no alias is stored) or
-    /// prunes the alias after it. Lock order: `self` (read), then `aliases`
-    /// (write); nothing takes them the other way round. Hands the item back
-    /// when nothing is registered under `id`.
-    pub fn deliver_aliased<A: std::hash::Hash + Eq + Clone + std::fmt::Debug>(
-        &self,
-        id: &K,
-        item: RoutedItem,
-        alias: Option<&A>,
-        aliases: &SenderHash<A, RoutedItem>,
-    ) -> Result<(), RoutedItem> {
-        self.deliver_then(id, item, |entry| {
-            if let Some(alias) = alias {
-                aliases.insert_entry(alias.clone(), entry.alias());
-            }
+    fn lease(&self, id: K) -> Option<LeaseRef> {
+        self.newest(&id, |entry| entry.lease.clone())
+    }
+}
+
+/// A byte stream the blocking client speaks the TWS protocol over, opened by
+/// [`ClientBuilder::connector`](crate::client::blocking::ClientBuilder::connector).
+///
+/// The client reads and writes from two threads at once, so it clones the
+/// stream; it polls for shutdown between reads, so it sets a read timeout;
+/// and it unsticks a write blocked on a peer that stopped reading, so it
+/// shuts the stream down. The methods mirror [`TcpStream`]'s, which
+/// implements this trait.
+///
+/// # Examples
+///
+/// A stream that wraps a [`TcpStream`], as a SOCKS crate's might:
+///
+/// ```no_run
+/// use std::io::{self, Read, Write};
+/// use std::net::TcpStream;
+/// use std::time::Duration;
+/// use ibapi::client::blocking::BlockingStream;
+///
+/// struct Tunnel(TcpStream);
+///
+/// impl Read for Tunnel {
+///     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> { self.0.read(buf) }
+/// }
+/// impl Write for Tunnel {
+///     fn write(&mut self, buf: &[u8]) -> io::Result<usize> { self.0.write(buf) }
+///     fn flush(&mut self) -> io::Result<()> { self.0.flush() }
+/// }
+/// impl BlockingStream for Tunnel {
+///     fn try_clone(&self) -> io::Result<Self> { Ok(Tunnel(self.0.try_clone()?)) }
+///     fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> { self.0.set_read_timeout(timeout) }
+///     fn shutdown(&self) -> io::Result<()> { self.0.shutdown(std::net::Shutdown::Both) }
+/// }
+/// ```
+pub trait BlockingStream: Read + Write + Send + Sized + 'static {
+    /// A second handle to the same stream. Reads and writes on the clones
+    /// can run concurrently from different threads. A clone that shares a
+    /// lock with its siblings delays every write behind a pending read, by
+    /// up to the read timeout.
+    fn try_clone(&self) -> std::io::Result<Self>;
+
+    /// Make a read with no data fail with [`ErrorKind::WouldBlock`] or
+    /// [`ErrorKind::TimedOut`] after `timeout`, on this handle and its
+    /// clones. The client sets 1 s, and treats such a failure as idle.
+    ///
+    /// [`ErrorKind::WouldBlock`]: std::io::ErrorKind::WouldBlock
+    /// [`ErrorKind::TimedOut`]: std::io::ErrorKind::TimedOut
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()>;
+
+    /// Shut both directions down, on every clone: pending and later reads
+    /// and writes on any handle return, with an error or end of stream.
+    /// [`TcpStream::shutdown`] with [`Both`](std::net::Shutdown::Both).
+    fn shutdown(&self) -> std::io::Result<()>;
+}
+
+impl BlockingStream for TcpStream {
+    fn try_clone(&self) -> std::io::Result<Self> {
+        TcpStream::try_clone(self)
+    }
+
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+        TcpStream::set_read_timeout(self, timeout)
+    }
+
+    fn shutdown(&self) -> std::io::Result<()> {
+        TcpStream::shutdown(self, std::net::Shutdown::Both)
+    }
+}
+
+/// [`BlockingStream`] without the `Sized` bound, so [`Socket`] can hold any.
+trait ErasedStream: Read + Write + Send {
+    fn try_clone_boxed(&self) -> std::io::Result<BoxedStream>;
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()>;
+    fn shutdown(&self) -> std::io::Result<()>;
+}
+
+impl<T: BlockingStream> ErasedStream for T {
+    fn try_clone_boxed(&self) -> std::io::Result<BoxedStream> {
+        Ok(Box::new(BlockingStream::try_clone(self)?))
+    }
+
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+        BlockingStream::set_read_timeout(self, timeout)
+    }
+
+    fn shutdown(&self) -> std::io::Result<()> {
+        BlockingStream::shutdown(self)
+    }
+}
+
+type BoxedStream = Box<dyn ErasedStream>;
+
+/// Opens one byte stream to TWS. [`Socket`] calls it to connect and again on
+/// every reconnect. Twin of the async `Connector`.
+#[derive(Clone)]
+pub(crate) struct Connector(Arc<dyn Fn() -> std::io::Result<BoxedStream> + Send + Sync>);
+
+impl Connector {
+    /// Wrap a caller's connect function.
+    pub(crate) fn from_stream<F, T>(open: F) -> Self
+    where
+        F: Fn() -> std::io::Result<T> + Send + Sync + 'static,
+        T: BlockingStream,
+    {
+        Self(Arc::new(move || Ok(Box::new(open()?) as BoxedStream)))
+    }
+
+    /// The built-in TCP connector.
+    pub(crate) fn tcp(address: String, tcp_no_delay: bool) -> Self {
+        Self::from_stream(move || {
+            let stream = TcpStream::connect(&address)?;
+            stream.set_nodelay(tcp_no_delay)?;
+            Ok(stream)
         })
     }
 
-    /// Deliver `item` to `id`'s route and run `then` on it, both under the
-    /// read lock.
-    fn deliver_then(&self, id: &K, item: RoutedItem, then: impl FnOnce(&Entry<RoutedItem>)) -> Result<(), RoutedItem> {
-        let senders = self.read();
-        let Some(entry) = senders.get(id) else {
-            return Err(item);
-        };
-        entry.deliver(id, item);
-        then(entry);
-        Ok(())
+    /// Open a stream with the read timeout the dispatcher polls on.
+    fn open(&self) -> std::io::Result<BoxedStream> {
+        let stream = (self.0)()?;
+        stream.set_read_timeout(Some(TWS_READ_TIMEOUT))?;
+        Ok(stream)
     }
+}
 
-    /// Send `message_fn()` to every route, skipping closed bounded ones (their
-    /// stream already ended), then clear them all under the same write lock,
-    /// so a route registered meanwhile can't be cleared unnotified. A send
-    /// fails only for a dropped subscription not yet cleaned up, which has
-    /// nobody to tell.
-    pub fn fail_all<F>(&self, message_fn: F)
-    where
-        F: Fn() -> RoutedItem,
-    {
-        let mut senders = self.write();
-        for entry in senders.values().filter(|entry| !entry.closed()) {
-            let _ = entry.sender.send(message_fn());
-        }
-        senders.clear();
+impl Debug for Connector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Connector")
     }
 }
 
 /// What `close` shuts down, and whether it has.
 ///
 /// Lock order: take this after `reader` / `writer`, never wait on them while
-/// holding it. `reconnect` and the error path of `read_message` / `write_all`
-/// follow it, and `close` takes only this, so a reconnect waiting behind a
+/// holding it. `reconnect`, `read_message` (before each frame and on error)
+/// and the error path of `write_all` follow it, and `close` takes only this, so a reconnect waiting behind a
 /// stuck write can never hold up the close that unsticks that write.
-#[derive(Debug)]
 struct CloseHandle {
     /// A clone of the active stream; `reconnect` refreshes it.
-    stream: TcpStream,
+    stream: BoxedStream,
     /// Latched by `close`; `reconnect` re-checks it under the same lock, so a
     /// stream it installs is either refused or closed after it.
     closed: bool,
@@ -1302,78 +1557,90 @@ struct CloseHandle {
     severed: bool,
 }
 
-#[derive(Debug)]
-pub(crate) struct TcpSocket {
-    reader: Mutex<TcpStream>,
-    writer: Mutex<TcpStream>,
+/// The three locks are taken through `transport::common::lock`, which recovers
+/// a poisoned guard. Unlike the state the poison-recovery note in
+/// `transport/common.rs` describes, a stream read or write cut short can leave
+/// it mid-frame. That is accepted because nothing under these locks can
+/// panic: the code there is stream I/O, plus the raw-capture tap, which logs its
+/// own I/O errors and disables itself. A caller's [`BlockingStream`] that
+/// panics in its own I/O breaks that: `lock` recovers the guard, and the
+/// stream may be left mid-frame, as a cut-short read leaves it.
+pub(crate) struct Socket {
+    /// Buffered: a frame is a 4-byte prefix and a body, which an unbuffered
+    /// stream reads with one syscall each. Replaced, never reused, on reconnect.
+    /// Its buffer outlives a `shutdown` of the stream, so `read_message`
+    /// checks the close handle before serving from it.
+    reader: Mutex<BufReader<BoxedStream>>,
+    writer: Mutex<BoxedStream>,
     close_handle: Mutex<CloseHandle>,
-    connection_url: String,
-    tcp_no_delay: bool,
+    connector: Connector,
     /// Byte-level capture of the inbound stream. Disabled unless
     /// `IBAPI_RAW_CAPTURE_DIR` is set; see [`RawFrameTap`].
     tap: RawFrameTap,
 }
-impl TcpSocket {
-    pub fn connect(address: &str, tcp_no_delay: bool) -> Result<Self, Error> {
-        let stream = TcpStream::connect(address)?;
-        Self::new(stream, address, tcp_no_delay)
-    }
 
-    pub fn new(stream: TcpStream, connection_url: &str, tcp_no_delay: bool) -> Result<Self, Error> {
-        let writer = stream.try_clone()?;
+impl Debug for Socket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Socket").finish_non_exhaustive()
+    }
+}
+
+impl Socket {
+    /// Open the first stream through `connector`.
+    pub(crate) fn connect(connector: Connector) -> Result<Self, Error> {
+        let stream = connector.open()?;
         let close_handle = CloseHandle {
-            stream: stream.try_clone()?,
+            stream: stream.try_clone_boxed()?,
             closed: false,
             severed: false,
         };
 
-        stream.set_read_timeout(Some(TWS_READ_TIMEOUT))?;
-        stream.set_nodelay(tcp_no_delay)?;
-
         Ok(Self {
-            reader: Mutex::new(stream),
-            writer: Mutex::new(writer),
+            writer: Mutex::new(stream.try_clone_boxed()?),
+            reader: Mutex::new(BufReader::new(stream)),
             close_handle: Mutex::new(close_handle),
-            connection_url: connection_url.to_string(),
-            tcp_no_delay,
+            connector,
             tap: RawFrameTap::from_env(),
         })
+    }
+
+    /// The error I/O fails with after `close` or `sever`; `Ok` while open.
+    fn check_open(&self) -> Result<(), Error> {
+        let handle = lock(&self.close_handle);
+        if handle.closed {
+            Err(Error::Shutdown)
+        } else if handle.severed {
+            Err(Error::ConnectionReset)
+        } else {
+            Ok(())
+        }
     }
 
     /// An I/O failure after `close` is the close, and after `sever` the
     /// abandoned connection, not the peer.
     fn closed_or(&self, err: Error) -> Error {
-        let handle = lock(&self.close_handle);
-        if handle.closed {
-            Error::Shutdown
-        } else if handle.severed {
-            Error::ConnectionReset
-        } else {
-            err
-        }
+        self.check_open().err().unwrap_or(err)
     }
 }
 
-impl Reconnect for TcpSocket {
+impl Reconnect for Socket {
     fn reconnect(&self) -> Result<(), Error> {
-        let stream = TcpStream::connect(&self.connection_url)?;
-        stream.set_read_timeout(Some(TWS_READ_TIMEOUT))?;
-        stream.set_nodelay(self.tcp_no_delay)?;
+        let stream = self.connector.open()?;
 
         // The close handle last; see `CloseHandle` for the order.
-        let mut reader = self.reader.lock()?;
-        let mut writer = self.writer.lock()?;
-        let mut handle = self.close_handle.lock()?;
+        let mut reader = lock(&self.reader);
+        let mut writer = lock(&self.writer);
+        let mut handle = lock(&self.close_handle);
         if handle.closed {
             // Dropping `stream` closes the new connection.
             return Err(Error::Shutdown);
         }
-        *reader = stream.try_clone()?;
-        *writer = stream.try_clone()?;
+        *reader = BufReader::new(stream.try_clone_boxed()?);
+        *writer = stream.try_clone_boxed()?;
         handle.stream = stream;
         handle.severed = false;
 
-        // One capture file per TCP stream: splicing two of them would
+        // One capture file per stream: splicing two of them would
         // read back as a desync at the seam that never happened.
         self.tap.start_new_segment();
 
@@ -1391,8 +1658,8 @@ impl Reconnect for TcpSocket {
             return;
         }
         handle.severed = true;
-        if let Err(e) = handle.stream.shutdown(std::net::Shutdown::Both) {
-            debug!("socket shutdown returned: {e:?}");
+        if let Err(e) = handle.stream.shutdown() {
+            debug!("stream shutdown returned: {e:?}");
         }
     }
 }
@@ -1414,7 +1681,7 @@ pub(crate) trait Reconnect {
 }
 
 pub(crate) trait Stream: Io + Reconnect + Sync + Send + 'static + std::fmt::Debug {}
-impl Stream for TcpSocket {}
+impl Stream for Socket {}
 
 /// Reads one frame's bytes, keeping partial progress across read timeouts.
 ///
@@ -1491,14 +1758,17 @@ pub(crate) fn read_message(reader: &mut impl Read, tap: &RawFrameTap) -> Result<
     Ok(data)
 }
 
-impl Io for TcpSocket {
+impl Io for Socket {
     fn read_message(&self) -> Result<Vec<u8>, Error> {
-        let mut reader = self.reader.lock()?;
+        let mut reader = lock(&self.reader);
+        // `shutdown` fails reads on the stream, not on bytes already buffered
+        // from it, so check before serving those.
+        self.check_open()?;
         read_message(&mut *reader, &self.tap).map_err(|err| self.closed_or(err))
     }
 
     fn write_all(&self, buf: &[u8]) -> Result<(), Error> {
-        let mut writer = self.writer.lock()?;
+        let mut writer = lock(&self.writer);
         writer.write_all(buf).map_err(|err| self.closed_or(err.into()))
     }
 
@@ -1507,11 +1777,11 @@ impl Io for TcpSocket {
         if std::mem::replace(&mut handle.closed, true) {
             return;
         }
-        // Socket-level, not per clone: sends FIN, and fails pending and later
-        // reads and writes on every clone, so retained owners can't hold the
-        // session open.
-        if let Err(e) = handle.stream.shutdown(std::net::Shutdown::Both) {
-            debug!("socket shutdown returned: {e:?}");
+        // Stream-level, not per clone: sends FIN on TCP, and fails pending
+        // and later reads and writes on every clone, so retained owners can't
+        // hold the session open.
+        if let Err(e) = handle.stream.shutdown() {
+            debug!("stream shutdown returned: {e:?}");
         }
     }
 }

@@ -1,12 +1,12 @@
 use std::time::Duration as StdDuration;
 
 use ibapi::contracts::Contract;
-use ibapi::market_data::historical::{Bar, BarSize, BarTimestamp, Duration, HistoricalBarUpdate, WhatToShow};
+use ibapi::market_data::historical::{Bar, BarSize, BarTimestamp, Duration, HistoricalDataFrame, PagingStop, WhatToShow};
 use ibapi::market_data::IgnoreSize;
 use ibapi::market_data::TradingHours;
 use ibapi::subscriptions::SubscriptionItem;
 use ibapi::Error;
-use ibapi_integration_sync::{connect, read_to_terminal};
+use ibapi_integration_sync::{client_builder, connect, read_to_terminal};
 use ibapi_test::ClientId;
 use serial_test::serial;
 use time::macros::datetime;
@@ -55,7 +55,10 @@ fn historical_data_daily() {
         .expect("historical_data failed");
 
     assert!(!data.bars.is_empty(), "expected non-empty bars");
-    assert!(data.bars[0].volume >= 0.0, "volume should be non-negative");
+    assert!(
+        data.bars[0].volume.is_some_and(|v| v >= 0.0),
+        "TRADES volume should be present and non-negative"
+    );
 }
 
 #[test]
@@ -132,7 +135,7 @@ fn historical_schedule() {
 
     let contract = Contract::stock("AAPL").build();
     let schedule = client
-        .historical_schedules(&contract, Duration::months(1))
+        .historical_schedule(&contract, Duration::months(1))
         .fetch()
         .expect("historical_schedule failed");
 
@@ -143,62 +146,161 @@ fn historical_schedule() {
 #[serial(historical)]
 fn historical_ticks_trade() {
     let client_id = ClientId::get();
-    let client = connect(&client_id);
+    // A stalled reply fails the test instead of hanging the run
+    let client = client_builder(&client_id)
+        .one_shot_timeout(StdDuration::from_secs(60))
+        .connect()
+        .expect("connection failed");
 
     let contract = Contract::stock("AAPL").build();
     let end = time::OffsetDateTime::now_utc() - time::Duration::hours(1);
-    let subscription = client
-        .historical_ticks(&contract, 100)
+    let ticks = client
+        .historical_ticks(&contract)
         .ending(end)
-        .trade()
+        .count(100)
+        .last()
         .expect("historical_ticks_trade failed");
 
-    let _tick = subscription.next_timeout(StdDuration::from_secs(10));
+    assert!(!ticks.is_empty(), "expected historical ticks");
 }
 
 #[test]
 #[serial(historical)]
 fn historical_ticks_bid_ask() {
     let client_id = ClientId::get();
-    let client = connect(&client_id);
+    // A stalled reply fails the test instead of hanging the run
+    let client = client_builder(&client_id)
+        .one_shot_timeout(StdDuration::from_secs(60))
+        .connect()
+        .expect("connection failed");
 
     let contract = Contract::stock("AAPL").build();
     let end = time::OffsetDateTime::now_utc() - time::Duration::hours(1);
-    let subscription = client
-        .historical_ticks(&contract, 100)
+    let ticks = client
+        .historical_ticks(&contract)
         .ending(end)
+        .count(100)
         .bid_ask(IgnoreSize::No)
         .expect("historical_ticks_bid_ask failed");
 
-    let _tick = subscription.next_timeout(StdDuration::from_secs(10));
+    assert!(!ticks.is_empty(), "expected historical ticks");
 }
 
 #[test]
 #[serial(historical)]
 fn historical_ticks_mid_point() {
     let client_id = ClientId::get();
-    let client = connect(&client_id);
+    // A stalled reply fails the test instead of hanging the run
+    let client = client_builder(&client_id)
+        .one_shot_timeout(StdDuration::from_secs(60))
+        .connect()
+        .expect("connection failed");
 
     let contract = Contract::stock("AAPL").build();
     let end = time::OffsetDateTime::now_utc() - time::Duration::hours(1);
-    let subscription = client
-        .historical_ticks(&contract, 100)
+    let ticks = client
+        .historical_ticks(&contract)
         .ending(end)
+        .count(100)
         .mid_point()
         .expect("historical_ticks_mid_point failed");
 
-    let _tick = subscription.next_timeout(StdDuration::from_secs(10));
+    assert!(!ticks.is_empty(), "expected historical ticks");
+}
+
+// A past regular-hours window on AAPL, ten seconds that hold several hundred ticks of each kind
+const TICKS_START: OffsetDateTime = datetime!(2026-11-25 15:00:00 UTC);
+const TICKS_END: OffsetDateTime = datetime!(2026-11-25 15:00:10 UTC);
+
+/// Ticks sorted oldest first, all in `[from, end)`.
+fn assert_ticks_in(times: impl IntoIterator<Item = OffsetDateTime>, from: OffsetDateTime, end: OffsetDateTime) {
+    let times: Vec<OffsetDateTime> = times.into_iter().collect();
+    if let Some(index) = times.windows(2).position(|pair| pair[0] > pair[1]) {
+        panic!("ticks out of order at {index}: {} then {}", times[index], times[index + 1]);
+    }
+    if let Some(time) = times.iter().find(|time| !(from..end).contains(*time)) {
+        panic!("tick at {time} is outside [{from}, {end})");
+    }
 }
 
 #[test]
 #[serial(historical)]
-fn cancel_historical_ticks_succeeds() {
+fn historical_ticks_between_pages_back_to_the_start() {
     let client_id = ClientId::get();
-    let client = connect(&client_id);
+    let client = client_builder(&client_id)
+        .one_shot_timeout(StdDuration::from_secs(60))
+        .connect()
+        .expect("connection failed");
+    let contract = Contract::stock("AAPL").build();
 
-    // Cancel with an arbitrary request_id - should not error even if no request is pending
-    let result = client.cancel_historical_ticks(99999);
-    assert!(result.is_ok(), "cancel_historical_ticks failed: {:?}", result.err());
+    let result = client
+        .historical_ticks(&contract)
+        .between(TICKS_START, TICKS_END)
+        .last()
+        .expect("between failed");
+
+    assert_eq!(result.stop, PagingStop::ReachedStart);
+    assert_eq!(result.from, Some(TICKS_START));
+    assert!(!result.ticks.is_empty(), "expected ticks in the window");
+    assert_ticks_in(result.ticks.iter().map(|tick| tick.time), TICKS_START, TICKS_END);
+}
+
+/// Bid/ask quotes are the densest stream, and a quote page holds only one tick of its earliest
+/// second, which the pager fetches again.
+#[test]
+#[serial(historical)]
+fn historical_ticks_between_bid_ask_pages_back_to_the_start() {
+    let client_id = ClientId::get();
+    let client = client_builder(&client_id)
+        .one_shot_timeout(StdDuration::from_secs(60))
+        .connect()
+        .expect("connection failed");
+    let contract = Contract::stock("AAPL").build();
+
+    let result = client
+        .historical_ticks(&contract)
+        .between(TICKS_START, TICKS_END)
+        .bid_ask(IgnoreSize::No)
+        .expect("between failed");
+
+    assert_eq!(result.stop, PagingStop::ReachedStart);
+    assert_eq!(result.from, Some(TICKS_START));
+    assert!(!result.ticks.is_empty(), "expected quotes in the window");
+    assert_ticks_in(result.ticks.iter().map(|tick| tick.time), TICKS_START, TICKS_END);
+}
+
+/// `latest` keeps whole seconds holding the limit; paging on with `between(start, from)` then
+/// returns the rest of the window, with no tick fetched twice.
+#[test]
+#[serial(historical)]
+fn historical_ticks_latest_then_between_resumes_without_overlap() {
+    let client_id = ClientId::get();
+    let client = client_builder(&client_id)
+        .one_shot_timeout(StdDuration::from_secs(60))
+        .connect()
+        .expect("connection failed");
+    let contract = Contract::stock("AAPL").build();
+
+    let latest = client.historical_ticks(&contract).latest(100, TICKS_END).last().expect("latest failed");
+    assert_eq!(latest.stop, PagingStop::LimitReached);
+    assert!(latest.ticks.len() >= 100, "got {} ticks", latest.ticks.len());
+    let from = latest.from.expect("latest held ticks");
+    assert!(from > TICKS_START, "the window holds more than 100 ticks, so the limit stops inside it");
+
+    let rest = client
+        .historical_ticks(&contract)
+        .between(TICKS_START, from)
+        .last()
+        .expect("between failed");
+    let whole = client
+        .historical_ticks(&contract)
+        .between(TICKS_START, TICKS_END)
+        .last()
+        .expect("between failed");
+
+    assert_ticks_in(latest.ticks.iter().map(|tick| tick.time), from, TICKS_END);
+    assert_ticks_in(rest.ticks.iter().map(|tick| tick.time), TICKS_START, from);
+    assert_eq!(rest.ticks.len() + latest.ticks.len(), whole.ticks.len());
 }
 
 #[test]
@@ -209,7 +311,7 @@ fn histogram_data_weekly() {
 
     let contract = Contract::stock("AAPL").build();
     let data = client
-        .histogram_data(&contract, TradingHours::Regular, BarSize::Week)
+        .histogram_data(&contract, Duration::WEEK, TradingHours::Regular)
         .expect("histogram_data failed");
 
     assert!(!data.is_empty(), "expected non-empty histogram data");
@@ -282,7 +384,7 @@ fn historical_data_stream_buffer_limit_fails_a_stalled_reader() {
         .historical_data(&contract, BarSize::Min15)
         .duration(Duration::days(1))
         .buffer_limit(1)
-        .stream()
+        .subscribe_with_updates()
         .expect("stream failed");
     std::thread::sleep(StdDuration::from_secs(2)); // stall: the initial bars and End both arrive
 
@@ -302,17 +404,71 @@ fn historical_data_stream_buffer_limit_reader_keeps_up() {
         .historical_data(&contract, BarSize::Min15)
         .duration(Duration::days(1))
         .buffer_limit(4)
-        .stream()
+        .subscribe_with_updates()
         .expect("stream failed");
 
     let mut saw_bars = false;
     loop {
         match subscription.next_timeout(StdDuration::from_secs(30)) {
-            Some(Ok(SubscriptionItem::Data(HistoricalBarUpdate::Historical(bars)))) => saw_bars = !bars.is_empty(),
-            Some(Ok(SubscriptionItem::Data(HistoricalBarUpdate::End { .. }))) => break,
+            Some(Ok(SubscriptionItem::Data(HistoricalDataFrame::Bars(bars)))) => saw_bars = !bars.is_empty(),
+            Some(Ok(SubscriptionItem::Data(HistoricalDataFrame::End { .. }))) => break,
             Some(Ok(item)) => eprintln!("item: {item:?}"),
             other => panic!("expected the initial bars then End, got {other:?}"),
         }
     }
     assert!(saw_bars, "expected initial bars before End");
+}
+
+// A daily bar whose session contains the end time holds the whole session,
+// where no hourly bar starts at or after the end
+// (docs/wire-facts/market-data.md#a-daily-or-weekly-bar-holds-its-whole-session-past-the-requests-end).
+// The async and sync copies use different symbols, so they never send TWS the
+// same request.
+#[test]
+#[serial(historical)]
+fn historical_data_daily_bar_holds_the_session_past_its_end() {
+    let client_id = ClientId::get();
+    let client = connect(&client_id);
+    let contract = Contract::stock("SPY").build();
+    let week_ago = OffsetDateTime::now_utc() - time::Duration::days(7);
+
+    // The last session up to a week ago: completed, and never a holiday.
+    let recent = client
+        .historical_data(&contract, BarSize::Day)
+        .ending(week_ago)
+        .duration(Duration::days(1))
+        .fetch()
+        .expect("daily fetch failed");
+    let BarTimestamp::Date(day) = recent.bars.last().expect("a daily bar").date else {
+        panic!("a daily bar carries a date: {:?}", recent.bars);
+    };
+    // 16:00 UTC is inside the US session in summer and winter; 23:00 is after it.
+    let inside = day.with_hms(16, 0, 0).expect("valid time").assume_utc();
+    let after = day.with_hms(23, 0, 0).expect("valid time").assume_utc();
+
+    let cut = client
+        .historical_data(&contract, BarSize::Day)
+        .ending(inside)
+        .duration(Duration::days(1))
+        .fetch()
+        .expect("daily fetch ending inside the session failed");
+    let whole = client
+        .historical_data(&contract, BarSize::Day)
+        .ending(after)
+        .duration(Duration::days(1))
+        .fetch()
+        .expect("daily fetch ending after the session failed");
+    let hours = client
+        .historical_data(&contract, BarSize::Hour)
+        .ending(inside)
+        .duration(Duration::days(1))
+        .fetch()
+        .expect("hourly fetch failed");
+
+    let bar = cut.bars.last().expect("a daily bar");
+    assert_eq!(bar.date, BarTimestamp::Date(day));
+    assert_eq!(Some(bar), whole.bars.last());
+    // Hourly bars run up to the end: the last one starts an hour before it.
+    let last = hours.bars.last().expect("an hourly bar");
+    assert_eq!(last.date, BarTimestamp::DateTime(inside - time::Duration::hours(1)));
 }

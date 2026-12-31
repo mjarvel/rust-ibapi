@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{HashSet, VecDeque},
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         LazyLock, Mutex, RwLock,
@@ -10,7 +10,7 @@ use std::{
 #[cfg(feature = "sync")]
 use crossbeam::channel;
 
-use crate::accounts::types::AccountId;
+use crate::accounts::AccountId;
 use crate::client::ids::{OrderId, RequestId};
 use crate::messages::{OutgoingMessages, ResponseMessage};
 use crate::transport::common::Lease;
@@ -38,6 +38,9 @@ pub(crate) struct MessageBusStub {
     pub request_messages: RwLock<Vec<Vec<u8>>>,
     /// Pre-built responses, served in order.
     pub ordered_responses: Vec<ResponseMessage>,
+    /// Responses for each request in turn, served before `ordered_responses`. See
+    /// [`MessageBusStub::with_responses_per_request`].
+    request_responses: Mutex<VecDeque<Vec<RoutedItem>>>,
     /// The `limit` of each bounded `send_request_capped` call, in order. The stub
     /// doesn't enforce it; overflow is tested on the real buses.
     pub buffer_limits: RwLock<Vec<usize>>,
@@ -75,13 +78,18 @@ pub(crate) struct MessageBusStub {
     open_sync_senders: Mutex<Vec<channel::Sender<RoutedItem>>>,
     #[cfg(feature = "async")]
     open_async_senders: Mutex<Vec<broadcast::Sender<RoutedItem>>>,
+    /// Never fed: the stub delivers no global notices.
+    link: crate::transport::link_state::LinkWatch,
 }
 
 /// What `send_message` does after recording the message.
 #[derive(Clone, Copy)]
 enum SendMode {
     Succeed,
-    Fail,
+    /// Succeed until this many messages are recorded, then fail with `ConnectionReset`.
+    FailAfter(usize),
+    /// Fail with `Reconnecting` without recording the message.
+    Refuse,
     #[cfg(feature = "async")]
     Stall,
 }
@@ -102,6 +110,7 @@ impl Default for MessageBusStub {
         Self {
             request_messages: RwLock::new(vec![]),
             ordered_responses: vec![],
+            request_responses: Mutex::default(),
             buffer_limits: RwLock::new(vec![]),
             #[cfg(feature = "async")]
             executions_requests: RwLock::new(vec![]),
@@ -121,6 +130,7 @@ impl Default for MessageBusStub {
             open_sync_senders: Mutex::default(),
             #[cfg(feature = "async")]
             open_async_senders: Mutex::default(),
+            link: Default::default(),
         }
     }
 }
@@ -134,6 +144,15 @@ impl Drop for MessageBusStub {
 }
 
 impl MessageBusStub {
+    /// The transports' `Client::on_socket` check: `SocketReplaced` once the socket has moved on.
+    fn refuse_stale_socket(&self, expected_socket: Option<u64>) -> Result<(), Error> {
+        let current = self.link.restored_outages().socket;
+        match expected_socket {
+            Some(expected) if expected != current => Err(Error::SocketReplaced { expected, current }),
+            _ => Ok(()),
+        }
+    }
+
     fn record_buffer_limit(&self, bound: Option<crate::transport::BufferBound>) {
         if let Some(bound) = bound {
             self.buffer_limits.write().unwrap().push(bound.limit);
@@ -146,6 +165,29 @@ impl MessageBusStub {
     pub fn with_ordered_responses(ordered_responses: Vec<ResponseMessage>) -> Self {
         let mut stub = Self::default();
         stub.ordered_responses = ordered_responses;
+        stub
+    }
+
+    /// Answer the first requests with their own responses, one entry per request in order; later
+    /// requests get none. For a request API that pages over several requests.
+    pub fn with_responses_per_request(responses: Vec<Vec<ResponseMessage>>) -> Self {
+        Self::with_items_then_responses(Vec::new(), responses)
+    }
+
+    /// [`Self::with_responses_per_request`] whose first request gets `items`
+    /// as the dispatcher routed them, for an item no response classifies to
+    /// on its own: an order status stream's unsettled rejection, which
+    /// `OrderTaps` sends as a notice. `responses` serve the requests after it.
+    pub(crate) fn with_items_then_responses(items: Vec<RoutedItem>, responses: Vec<Vec<ResponseMessage>>) -> Self {
+        let mut queue: VecDeque<Vec<RoutedItem>> = responses
+            .into_iter()
+            .map(|responses| responses.into_iter().map(classify_like_dispatcher).collect())
+            .collect();
+        if !items.is_empty() {
+            queue.push_front(items);
+        }
+        let stub = Self::default();
+        *stub.request_responses.lock().unwrap() = queue;
         stub
     }
 
@@ -191,7 +233,24 @@ impl MessageBusStub {
     /// Make each `send_message` fail with [`Error::ConnectionReset`] after
     /// recording it, as a write to a lost connection does.
     pub fn with_failing_sends(mut self) -> Self {
-        self.send_mode = SendMode::Fail;
+        self.send_mode = SendMode::FailAfter(0);
+        self
+    }
+
+    /// Make each `send_message` fail with [`Error::Reconnecting`] without recording the
+    /// message, as a request refused while the client reconnects is: nothing reaches the wire.
+    /// The real bus's refusal is pinned by the transport tests
+    /// `sends_are_refused_while_disconnected` and `sends_are_refused_during_the_reconnect_handshake`.
+    pub fn with_refused_sends(mut self) -> Self {
+        self.send_mode = SendMode::Refuse;
+        self
+    }
+
+    /// Let the first `n` messages send, then make each later `send_message` fail with
+    /// [`Error::ConnectionReset`] after recording it, as a connection lost partway through a
+    /// multi-order submit does.
+    pub fn with_sends_failing_after(mut self, n: usize) -> Self {
+        self.send_mode = SendMode::FailAfter(n);
         self
     }
 
@@ -237,11 +296,16 @@ impl MessageBusStub {
     /// [`Self::with_connection_resets`], in which case the leading requests get
     /// a reset instead — the transport delivers one to every in-flight
     /// subscription when the socket drops, and delivers no responses at all.
+    /// After the resets, a stub built with [`Self::with_responses_per_request`]
+    /// gives the leading requests their own responses.
     fn routed_items_for_request(&self) -> Vec<RoutedItem> {
         let remaining = self.connection_resets.load(Ordering::SeqCst);
         if remaining > 0 {
             self.connection_resets.store(remaining - 1, Ordering::SeqCst);
             return vec![RoutedItem::Error(Error::ConnectionReset)];
+        }
+        if let Some(items) = self.request_responses.lock().unwrap().pop_front() {
+            return items;
         }
         self.routed_items()
     }
@@ -279,7 +343,9 @@ fn classify_like_dispatcher(message: ResponseMessage) -> RoutedItem {
             // Request-less: a warning is informational, a hard error fails the
             // in-flight one-shot. The stub has exactly one channel, so both
             // land here rather than on a notice broadcaster.
-            ErrorDisposition::NoticeOnly(notice) => RoutedItem::Notice(notice),
+            ErrorDisposition::NoticeOnly(notice) | ErrorDisposition::NoticeAndOrders(notice, _) | ErrorDisposition::NoticeAndPositions(notice) => {
+                RoutedItem::Notice(notice)
+            }
             ErrorDisposition::NoticeAndFailOneShots(_, error) => RoutedItem::Error(error),
         },
         // Ends the dispatcher loop on a real transport, so it never reaches a
@@ -301,14 +367,22 @@ impl MessageBus for MessageBusStub {
         Ok(mock_request(self, MockRoute::Request(request_id), message))
     }
 
+    fn send_executions_request(&self, request_id: RequestId, message: &[u8], expected_socket: Option<u64>) -> Result<InternalSubscription, Error> {
+        self.refuse_stale_socket(expected_socket)?;
+        MessageBus::send_request_capped(self, request_id, message, None)
+    }
+
     fn send_order_request(&self, order_id: OrderId, message: &[u8]) -> Result<InternalSubscription, Error> {
         Ok(mock_request(self, MockRoute::Order(order_id), message))
     }
 
     fn send_message(&self, message: &[u8]) -> Result<(), Error> {
+        if let SendMode::Refuse = self.send_mode {
+            return Err(Error::Reconnecting);
+        }
         self.request_messages.write().unwrap().push(message.to_vec());
         match self.send_mode {
-            SendMode::Fail => Err(Error::ConnectionReset),
+            SendMode::FailAfter(n) if self.request_messages.read().unwrap().len() > n => Err(Error::ConnectionReset),
             _ => Ok(()),
         }
     }
@@ -359,7 +433,13 @@ impl MessageBus for MessageBusStub {
         Ok(subscription)
     }
 
-    fn send_shared_request(&self, message_type: OutgoingMessages, message: &[u8]) -> Result<InternalSubscription, Error> {
+    fn send_shared_request_on_socket(
+        &self,
+        message_type: OutgoingMessages,
+        message: &[u8],
+        expected_socket: Option<u64>,
+    ) -> Result<InternalSubscription, Error> {
+        self.refuse_stale_socket(expected_socket)?;
         Ok(mock_request(self, MockRoute::Shared(message_type), message))
     }
 
@@ -403,6 +483,14 @@ impl MessageBus for MessageBusStub {
         self.session_generation.load(Ordering::Relaxed)
     }
 
+    fn link_state(&self) -> crate::notices::LinkState {
+        self.link.state()
+    }
+
+    fn restored_outages(&self) -> crate::notices::RestoredOutages {
+        self.link.restored_outages()
+    }
+
     // fn process_messages(&mut self, _server_version: i32) -> Result<(), Error> {
     //     Ok(())
     // }
@@ -436,7 +524,11 @@ fn mock_request(stub: &MessageBusStub, route: MockRoute, message: &[u8]) -> Inte
     match route {
         MockRoute::Request(request_id) => subscription.request_id(request_id),
         MockRoute::Order(order_id) => subscription.order_id(order_id),
-        MockRoute::Shared(message_type) => subscription.shared(SharedTicket { message_type, generation: 0 }),
+        MockRoute::Shared(message_type) => subscription.shared(SharedTicket {
+            message_type,
+            generation: 0,
+            reply: None,
+        }),
     }
     .build()
 }
@@ -454,7 +546,13 @@ impl AsyncMessageBus for MessageBusStub {
         Ok(self.seeded_subscription(message))
     }
 
-    async fn send_executions_request(&self, request_id: RequestId, message: Vec<u8>) -> Result<AsyncInternalSubscription, Error> {
+    async fn send_executions_request(
+        &self,
+        request_id: RequestId,
+        message: Vec<u8>,
+        expected_socket: Option<u64>,
+    ) -> Result<AsyncInternalSubscription, Error> {
+        self.refuse_stale_socket(expected_socket)?;
         self.executions_requests.write().unwrap().push(request_id);
         Ok(self.seeded_subscription(message))
     }
@@ -463,7 +561,13 @@ impl AsyncMessageBus for MessageBusStub {
         Ok(self.seeded_subscription(message))
     }
 
-    async fn send_shared_request(&self, _message_type: OutgoingMessages, message: Vec<u8>) -> Result<AsyncInternalSubscription, Error> {
+    async fn send_shared_request_on_socket(
+        &self,
+        _message_type: OutgoingMessages,
+        message: Vec<u8>,
+        expected_socket: Option<u64>,
+    ) -> Result<AsyncInternalSubscription, Error> {
+        self.refuse_stale_socket(expected_socket)?;
         Ok(self.seeded_subscription(message))
     }
 
@@ -472,10 +576,14 @@ impl AsyncMessageBus for MessageBusStub {
     }
 
     async fn send_message(&self, message: Vec<u8>) -> Result<(), Error> {
+        if let SendMode::Refuse = self.send_mode {
+            return Err(Error::Reconnecting);
+        }
         self.request_messages.write().unwrap().push(message);
         match self.send_mode {
-            SendMode::Succeed => Ok(()),
-            SendMode::Fail => Err(Error::ConnectionReset),
+            SendMode::Succeed | SendMode::Refuse => Ok(()),
+            SendMode::FailAfter(n) if self.request_messages.read().unwrap().len() > n => Err(Error::ConnectionReset),
+            SendMode::FailAfter(_) => Ok(()),
             SendMode::Stall => std::future::pending().await,
         }
     }
@@ -565,6 +673,14 @@ impl AsyncMessageBus for MessageBusStub {
 
     fn session_generation(&self) -> u64 {
         self.session_generation.load(Ordering::Relaxed)
+    }
+
+    fn link_state(&self) -> crate::notices::LinkState {
+        self.link.state()
+    }
+
+    fn restored_outages(&self) -> crate::notices::RestoredOutages {
+        self.link.restored_outages()
     }
 
     fn runtime_handle(&self) -> &tokio::runtime::Handle {

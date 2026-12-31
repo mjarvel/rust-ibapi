@@ -6,10 +6,7 @@ use time::macros::{date, datetime};
 use crate::common::test_utils::helpers::assert_rejects_text_framing;
 use crate::market_data::historical::BarTimestamp;
 use crate::messages::IncomingMessages;
-use crate::testdata::builders::market_data::{
-    histogram_data_response, histogram_entry, historical_data_daily_bar, historical_data_response, historical_tick_bid_ask, historical_tick_last,
-    historical_tick_mid, historical_ticks_bid_ask_response, historical_ticks_last_response, historical_ticks_response,
-};
+use crate::testdata::builders::market_data::{histogram_data_response, histogram_entry, historical_data_daily_bar, historical_data_response};
 use crate::testdata::builders::ResponseProtoEncoder;
 
 // ---------------------------------------------------------------------------
@@ -53,13 +50,13 @@ fn decode_historical_data_proto_works() {
     assert_eq!(bars[0].high, 186.00);
     assert_eq!(bars[0].low, 185.00);
     assert_eq!(bars[0].close, 185.75);
-    assert_eq!(bars[0].volume, 1000.0);
-    assert_eq!(bars[0].wap, 185.625);
-    assert_eq!(bars[0].count, 150);
+    assert_eq!(bars[0].volume, Some(1000.0));
+    assert_eq!(bars[0].wap, Some(185.625));
+    assert_eq!(bars[0].count, Some(150));
 
     assert_eq!(bars[1].open, 186.00);
     assert_eq!(bars[1].date, BarTimestamp::Date(date!(2023 - 04 - 11)));
-    assert_eq!(bars[1].count, 300);
+    assert_eq!(bars[1].count, Some(300));
 }
 
 #[test]
@@ -97,18 +94,18 @@ fn decode_historical_ticks_last_proto_works() {
     assert!(done);
     assert_eq!(ticks.len(), 2);
 
-    assert_eq!(ticks[0].timestamp, datetime!(2023-04-10 13:30:00 UTC));
-    assert!(ticks[0].tick_attribute_last.past_limit);
-    assert!(!ticks[0].tick_attribute_last.unreported);
+    assert_eq!(ticks[0].time, datetime!(2023-04-10 13:30:00 UTC));
+    assert!(ticks[0].attributes.past_limit);
+    assert!(!ticks[0].attributes.unreported);
     assert_eq!(ticks[0].price, 11.63);
-    assert_eq!(ticks[0].size, Some(100.0));
+    assert_eq!(ticks[0].size, 100.0);
     assert_eq!(ticks[0].exchange, "ISLAND");
     assert_eq!(ticks[0].special_conditions, "O X");
 
-    assert_eq!(ticks[1].timestamp, datetime!(2023-04-10 13:30:01 UTC));
-    assert!(!ticks[1].tick_attribute_last.past_limit);
-    assert!(ticks[1].tick_attribute_last.unreported);
-    assert_eq!(ticks[1].size, Some(50.0));
+    assert_eq!(ticks[1].time, datetime!(2023-04-10 13:30:01 UTC));
+    assert!(!ticks[1].attributes.past_limit);
+    assert!(ticks[1].attributes.unreported);
+    assert_eq!(ticks[1].size, 50.0);
     assert_eq!(ticks[1].exchange, "FINRA");
 }
 
@@ -145,9 +142,8 @@ fn decode_historical_ticks_proto_works() {
     let (ticks, done) = decode_historical_ticks_proto(proto_msg).unwrap();
     assert_eq!(ticks.len(), 2);
     assert!(!done);
-    assert_eq!(ticks[0].timestamp, datetime!(2023-04-10 13:30:00 UTC));
+    assert_eq!(ticks[0].time, datetime!(2023-04-10 13:30:00 UTC));
     assert_eq!(ticks[0].price, 150.0);
-    assert_eq!(ticks[0].size, Some(100.0));
 }
 
 #[test]
@@ -171,13 +167,13 @@ fn decode_historical_ticks_bid_ask_proto_works() {
     let (ticks, done) = decode_historical_ticks_bid_ask_proto(proto_msg).unwrap();
     assert_eq!(ticks.len(), 1);
     assert!(done);
-    assert_eq!(ticks[0].timestamp, datetime!(2023-04-10 13:30:00 UTC));
-    assert!(ticks[0].tick_attribute_bid_ask.bid_past_low);
-    assert!(!ticks[0].tick_attribute_bid_ask.ask_past_high);
+    assert_eq!(ticks[0].time, datetime!(2023-04-10 13:30:00 UTC));
+    assert!(ticks[0].attributes.bid_past_low);
+    assert!(!ticks[0].attributes.ask_past_high);
     assert_eq!(ticks[0].price_bid, 149.0);
     assert_eq!(ticks[0].price_ask, 151.0);
-    assert_eq!(ticks[0].size_bid, Some(100.0));
-    assert_eq!(ticks[0].size_ask, Some(200.0));
+    assert_eq!(ticks[0].size_bid, 100.0);
+    assert_eq!(ticks[0].size_ask, 200.0);
 }
 
 #[test]
@@ -221,10 +217,13 @@ fn decode_historical_data_end_proto_works() {
 
 #[test]
 fn decode_historical_data_end_accepted_renderings() {
-    // The two wire-verified renderings, selected by the gateway's timezone setting:
-    // instrument timezone (wall clock + zone, zone may contain spaces) and the UTC
-    // format captured from a 10.50 gateway in #808.
+    // Every captured rendering: instrument timezone (wall clock + zone, zone may
+    // contain spaces) and the UTC format from a 10.50 gateway (#808); Unix seconds
+    // and a bare date (as midnight UTC) from TWS 10.54 (#1620).
     let cases = [
+        ("1797622800", datetime!(2026-12-18 19:40:00 UTC)),
+        ("20261224", datetime!(2026-12-24 00:00:00 UTC)),
+        (" 20261224 ", datetime!(2026-12-24 00:00:00 UTC)),
         ("20260101 09:30:00 US/Eastern", datetime!(2026-01-01 14:30:00 UTC)),
         ("20260101 09:30:00 China Standard Time", datetime!(2026-01-01 01:30:00 UTC)),
         ("20260101 09:30:00 UTC", datetime!(2026-01-01 09:30:00 UTC)),
@@ -246,25 +245,44 @@ fn decode_historical_data_end_accepted_renderings() {
 }
 
 #[test]
+fn decode_historical_data_end_epoch_seconds() {
+    let proto_msg = crate::proto::HistoricalDataEnd {
+        req_id: Some(9002),
+        start_date_str: Some("1797622800".into()),
+        end_date_str: Some("1797623040".into()),
+    };
+
+    let (start, end) = decode_historical_data_end_proto(proto_msg).unwrap();
+    assert_eq!(start, datetime!(2026-12-18 19:40:00 UTC));
+    assert_eq!(end, datetime!(2026-12-18 19:44:00 UTC));
+}
+
+#[test]
 fn decode_historical_data_end_rejected_renderings() {
     // Unverified shapes fail loudly instead of being resolved in a guessed zone
     // (#904). A malformed clock is a parse error;
     // only a well-formed clock with an unknown zone is UnsupportedTimeZone, and the
     // error carries the whole zone name.
+    // (rendering, the text `Error::Parse` reports in `value`)
     let parse_errors = [
-        "",
-        "20260101 09:30:00",
-        "20260101  09:30:00 US/Eastern",
-        "2026-01-01 09:30:00",
-        "2026-01-01 09:30:00 UTC",
-        "20260101 09:30:00.0 US/Eastern",
-        "20260101 09:30 US/Eastern",
-        "20260101-09:30",
+        ("", ""),
+        ("999999999999999999999999", "999999999999999999999999"),
+        ("9223372036854775807", "9223372036854775807"),
+        ("1234567", "1234567"),
+        ("20261318", "20261318"),
+        ("20260101 09:30:00", "20260101 09:30:00"),
+        ("20260101  09:30:00 US/Eastern", ""),
+        ("2026-01-01 09:30:00", "2026-01-01 09:30:00"),
+        ("2026-01-01 09:30:00 UTC", "2026-01-01"),
+        ("20260101 09:30:00.0 US/Eastern", "09:30:00.0"),
+        ("20260101 09:30 US/Eastern", "09:30"),
+        ("20260101-09:30", "20260101-09:30"),
+        ("20260101-09:30:00Z", "20260101-09:30:00Z"),
     ];
-    for rendering in parse_errors {
+    for (rendering, expected) in parse_errors {
         let err = super::parse_historical_data_end_timestamp(rendering).unwrap_err();
         assert!(
-            matches!(err, Error::Parse(..) | Error::ParseTime(_)),
+            matches!(err, Error::Parse { ref value, .. } if value == expected),
             "rendering: {rendering:?} -> {err:?}"
         );
     }
@@ -294,6 +312,27 @@ fn decode_historical_schedule_proto_works() {
     assert_eq!(result.time_zone, "US/Eastern");
     assert_eq!(result.sessions.len(), 1);
     assert_eq!(result.sessions[0].reference, date!(2026 - 01 - 02));
+}
+
+#[test]
+fn decode_historical_schedule_rejects_malformed_session_times() {
+    let schedule = |start: &str, ref_date: &str| crate::proto::HistoricalSchedule {
+        req_id: Some(1),
+        start_date_time: Some("20260101-09:30:00".into()),
+        end_date_time: Some("20260105-16:00:00".into()),
+        time_zone: Some("US/Eastern".into()),
+        historical_sessions: vec![crate::proto::HistoricalSession {
+            start_date_time: Some(start.into()),
+            end_date_time: Some("20260102-16:00:00".into()),
+            ref_date: Some(ref_date.into()),
+        }],
+    };
+
+    let err = decode_historical_schedule_proto(schedule("20260102 09:30:00", "20260102")).unwrap_err();
+    assert!(matches!(err, Error::Parse { ref value, .. } if value == "20260102 09:30:00"), "{err:?}");
+
+    let err = decode_historical_schedule_proto(schedule("20260102-09:30:00", "2026-01-02")).unwrap_err();
+    assert!(matches!(err, Error::Parse { ref value, .. } if value == "2026-01-02"), "{err:?}");
 }
 
 #[test]
@@ -339,9 +378,9 @@ fn decode_historical_data_update_proto_works() {
     assert_eq!(result.high, 151.0);
     assert_eq!(result.low, 149.5);
     assert_eq!(result.close, 150.75);
-    assert_eq!(result.volume, 1000.0);
-    assert_eq!(result.wap, 150.5);
-    assert_eq!(result.count, 42);
+    assert_eq!(result.volume, Some(1000.0));
+    assert_eq!(result.wap, Some(150.5));
+    assert_eq!(result.count, Some(42));
     assert_eq!(result.date, BarTimestamp::DateTime(datetime!(2023-04-10 13:30:00 UTC)));
 }
 
@@ -389,7 +428,7 @@ fn decode_historical_data_bar_rejects_missing_or_malformed_date() {
             ("update", update(Some(malformed)).map(|_| ())),
         ] {
             match result {
-                Err(Error::Parse(_, value, _)) => assert_eq!(value, malformed, "{path} path should carry the offending date"),
+                Err(Error::Parse { value, .. }) => assert_eq!(value, malformed, "{path} path should carry the offending date"),
                 other => panic!("{path} path: expected Error::Parse for {malformed:?}, got {other:?}"),
             }
         }
@@ -397,7 +436,7 @@ fn decode_historical_data_bar_rejects_missing_or_malformed_date() {
 }
 
 #[test]
-fn decode_historical_data_update_proto_missing_count_is_minus_one() {
+fn decode_historical_data_update_proto_missing_count_is_none() {
     let proto_msg = crate::proto::HistoricalDataUpdate {
         req_id: Some(1),
         historical_data_bar: Some(crate::proto::HistoricalDataBar {
@@ -407,7 +446,7 @@ fn decode_historical_data_update_proto_missing_count_is_minus_one() {
     };
 
     let result = decode_historical_data_update_proto(proto_msg).unwrap();
-    assert_eq!(result.count, -1);
+    assert_eq!(result.count, None);
 }
 
 // ---------------------------------------------------------------------------
@@ -509,7 +548,19 @@ fn decode_historical_data_proto_preserves_fractional_volume() {
         .to_proto();
 
     let bars = super::decode_historical_data_proto(p).unwrap();
-    assert_eq!(bars[0].volume, 0.5);
+    assert_eq!(bars[0].volume, Some(0.5));
+}
+
+/// TWS sends `-1` for volume, WAP and count on a bar type without trade data (MIDPOINT, BID,
+/// ASK, BID_ASK; live, server 226). The value matrix is pinned on `decode_bar_trade_fields`.
+#[test]
+fn decode_historical_data_proto_sentinel_is_none() {
+    let p = historical_data_response()
+        .bar(historical_data_daily_bar("20230101").volume(-1.0).wap(-1.0).count(-1))
+        .to_proto();
+
+    let bars = super::decode_historical_data_proto(p).unwrap();
+    assert_eq!((bars[0].volume, bars[0].wap, bars[0].count), (None, None, None));
 }
 
 #[test]
@@ -526,41 +577,10 @@ fn decode_historical_data_update_proto_rejects_malformed_volume() {
     assert_decimal_parse_error(super::decode_historical_data_update_proto(p), "abc");
 }
 
-// === tick and histogram sizes preserve fractional wire values (issue #716) ===
+// === histogram sizes preserve fractional wire values (issue #716; tick sizes: market_data/common/decoders_tests.rs) ===
 //
 // These are the regression the issue reports: under the old `i32` typing a wire
 // value of "0.5" failed `parse::<i32>()` and silently decoded as 0.
-
-#[test]
-fn decode_historical_ticks_proto_preserves_fractional_size() {
-    let p = historical_ticks_response()
-        .tick(historical_tick_mid(1_681_133_400, 150.0, 0.5))
-        .to_proto();
-
-    let (ticks, _) = super::decode_historical_ticks_proto(p).unwrap();
-    assert_eq!(ticks[0].size, Some(0.5));
-}
-
-#[test]
-fn decode_historical_ticks_last_proto_preserves_fractional_size() {
-    let p = historical_ticks_last_response()
-        .tick(historical_tick_last(1_681_133_400, 150.0, 0.25, "NYSE"))
-        .to_proto();
-
-    let (ticks, _) = super::decode_historical_ticks_last_proto(p).unwrap();
-    assert_eq!(ticks[0].size, Some(0.25));
-}
-
-#[test]
-fn decode_historical_ticks_bid_ask_proto_preserves_fractional_sizes() {
-    let p = historical_ticks_bid_ask_response()
-        .tick(historical_tick_bid_ask(1_681_133_400, 149.0, 151.0, 0.5, 0.75))
-        .to_proto();
-
-    let (ticks, _) = super::decode_historical_ticks_bid_ask_proto(p).unwrap();
-    assert_eq!(ticks[0].size_bid, Some(0.5));
-    assert_eq!(ticks[0].size_ask, Some(0.75));
-}
 
 #[test]
 fn decode_histogram_data_proto_preserves_fractional_size() {
@@ -579,15 +599,6 @@ fn decode_histogram_data_proto_rejects_malformed_size() {
         .to_proto();
 
     assert_decimal_parse_error(super::decode_histogram_data_proto(p), "abc");
-}
-
-#[test]
-fn decode_historical_ticks_proto_rejects_malformed_size() {
-    let p = historical_ticks_response()
-        .tick(historical_tick_mid(1_681_133_400, 150.0, 0.0).size_wire(Some("abc")))
-        .to_proto();
-
-    assert_decimal_parse_error(super::decode_historical_ticks_proto(p), "abc");
 }
 
 /// `HistoricalDataEnd` echoes the requested window, and the schedule decoder
@@ -617,4 +628,33 @@ fn window_edge_in_dst_fold_or_gap_decodes() {
     assert_eq!(fold, datetime!(2025-11-02 05:30:00 UTC));
     let gap = super::parse_schedule_date_time("20260308-02:30:00", tz).expect("gap resolves");
     assert_eq!(gap, datetime!(2026-03-08 07:30:00 UTC));
+}
+
+#[test]
+fn historical_tick_decoders_reject_invalid_wire_times() {
+    for time in [None, Some(i64::MAX)] {
+        let bid_ask = crate::proto::HistoricalTicksBidAsk {
+            historical_ticks_bid_ask: vec![crate::proto::HistoricalTickBidAsk { time, ..Default::default() }],
+            ..Default::default()
+        };
+        let last = crate::proto::HistoricalTicksLast {
+            historical_ticks_last: vec![crate::proto::HistoricalTickLast { time, ..Default::default() }],
+            ..Default::default()
+        };
+        let midpoint = crate::proto::HistoricalTicks {
+            historical_ticks: vec![crate::proto::HistoricalTick { time, ..Default::default() }],
+            ..Default::default()
+        };
+
+        for result in [
+            super::decode_historical_ticks_bid_ask_proto(bid_ask).map(|_| ()),
+            super::decode_historical_ticks_last_proto(last).map(|_| ()),
+            super::decode_historical_ticks_proto(midpoint).map(|_| ()),
+        ] {
+            assert!(
+                matches!(result, Err(crate::Error::Parse { field: Some("time"), .. })),
+                "wire time {time:?}: {result:?}"
+            );
+        }
+    }
 }

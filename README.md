@@ -12,12 +12,13 @@ local patches. Read `G:\repos\info\README.md` for the shared branch/worktree rul
 Numbered branches/worktrees are immutable checkpoints; build outputs and ignored
 local settings remain separate from their tracked source.
 
-The latest reconciliation (2026-11-07) merges upstream `main` at `01714527`
-(`6.0.0-dev`, breaking API changes versus 5.x) and is tagged `105`. Our fork
+The latest reconciliation (2026-12-31) merges upstream's release tag `v6.3.1`.
+We take upstream's release tags (`vX.Y.Z`), not unreleased commits on its
+`main`, and never `release/7.x`, which collects breaking changes. Our fork
 keeps sender-only cancellation and strict, notice-preserving single-attempt
 history (`fetch_once`, `snapshot_once`) on top of upstream's internals. See
-[reconciliation and validation](docs/upstream-reconciliation-2026-11-07.md);
-earlier records are dated 2026-10-09 and 2026-10-12.
+[reconciliation and validation](docs/upstream-reconciliation-2026-12-31.md);
+earlier records are dated 2026-10-09, 2026-10-12 and 2026-11-07.
 
 Checkpoints are immutable numerical tags on `main` (older ones also have
 frozen branches/worktrees). Consumers pin a tag through
@@ -35,7 +36,7 @@ An unofficial Rust client for the Interactive Brokers [TWS API](https://ibkrcamp
 Use it to retrieve account information, request real-time and historical market data, place and monitor orders, run market scans, and read news and Wall Street Horizon (WSH) event data. Contract builders check required fields at compile time, subscriptions cancel themselves when dropped, and the client reconnects automatically after a dropped connection.
 
 > **📚 Migrating?**
-> - [v5.x → v6.0](docs/migration-6.0.md) (in development)
+> - [v5.x → v6.0](docs/migration-6.0.md)
 > - [v4.x → v5.0](docs/migration-5.0.md)
 > - [v3.x → v4.x](docs/migration-4.0.md)
 > - [v2.x → v3.0](docs/migration-3.0.md): `Subscription` shape and notification handling
@@ -52,13 +53,13 @@ Add to your `Cargo.toml`:
 
 ```toml
 # Async only (default features)
-ibapi = "5.7"
+ibapi = "6.3"
 
 # Blocking only
-ibapi = { version = "5.7", default-features = false, features = ["sync"] }
+ibapi = { version = "6.3", default-features = false, features = ["sync"] }
 
 # Async + blocking together
-ibapi = { version = "5.7", default-features = false, features = ["sync", "async"] }
+ibapi = { version = "6.3", default-features = false, features = ["sync", "async"] }
 ```
 
 When both features are enabled, `ibapi::Client` is the async client; alias the blocking one to use both in the same module:
@@ -77,7 +78,7 @@ that also need request notices and optional wire-field presence can use historic
 then release the subscription. Its finite End proves completion; channel closure
 alone does not. Missing or invalid dates fail rather than becoming epoch, and
 optional values preserve explicit zero. Applications
-using continuous `order_update_stream()` can use `cancel_order_untracked(id, "")`
+using continuous `order_update_stream()` can use `cancel_order_untracked(id, &OrderCancel::default())`
 to write a cancellation without creating a per-order receiver. A local write is
 not broker acceptance; keep observing status, executions and errors. See the
 [migration guide](docs/migration-5.0.md#strict-history-and-observer-owned-cancellation).
@@ -143,9 +144,9 @@ let option = Contract::call("AAPL")
     .expires_on(2024, 12, 20)
     .build()?; // Err if the strike isn't positive and finite
 
-// Futures with convenience methods
+// Futures: the next quarterly month (ES lists Mar/Jun/Sep/Dec)
 let futures = Contract::futures("ES")
-    .front_month()  // Next expiring contract
+    .next_quarter()
     .build();
 
 // Forex pairs
@@ -347,7 +348,7 @@ fn main() {
 
 #### One-Shot Snapshot
 
-For a single snapshot rather than a streaming subscription, `snapshot_once(timeout)` requests snapshot mode, collects the ticks until the snapshot completes (or the timeout elapses), and returns them as a `Vec<TickTypes>` — no hand-written collect loop. `Quote::from_ticks` folds them into one value (bid, ask, last, sizes, volume, greeks); on a streaming subscription, `quote.apply(&tick)` keeps a `Quote` current.
+For a single snapshot rather than a streaming subscription, `fetch_snapshot(timeout)` requests snapshot mode, collects the ticks until the snapshot completes, and returns them as a `Vec<TickTypes>` — no hand-written collect loop. A rejection (such as 354, no market data permission) or a snapshot that doesn't end within `timeout` is an `Err`. TWS ends a snapshot itself within about 11 s (an option, live), so give `timeout` more than that. `Quote::from_ticks` folds them into one value (bid, ask, last, sizes, volume, greeks); on a streaming subscription, `quote.apply(&tick)` keeps a `Quote` current.
 
 ```rust
 use ibapi::client::blocking::Client;
@@ -360,7 +361,7 @@ fn main() {
 
     let ticks = client
         .market_data(&contract)
-        .snapshot_once(Duration::from_secs(5))
+        .fetch_snapshot(Duration::from_secs(15))
         .expect("snapshot request failed!");
 
     let quote = Quote::from_ticks(&ticks);
@@ -370,9 +371,9 @@ fn main() {
 
 #### Collecting Results
 
-Any `Subscription<T>` can also be collected without a loop: `collect_for(timeout)` returns whatever arrived in time, and `collect_until(timeout, stop)` returns early once the `stop` predicate accepts the items collected so far. For requests that end, such as contract details, `collect_to_end_within(timeout)` collects the whole result or fails with `Error::Timeout`.
+Any `Subscription<T>` can also be collected without a loop: `collect_for(timeout)` returns whatever arrived in time, and `collect_until(timeout, stop)` returns early once the `stop` predicate accepts the items collected so far. If the stream ends with an error first, such as a TWS rejection, both return a `CollectError` holding the error and the items read before it (see the [6.0 migration guide](docs/migration-6.0.md#collect_for-and-collect_until-return-a-terminal-error-with-the-rows)). For requests that end, such as contract details, `collect_to_end_within(timeout)` collects the whole result or fails with `Error::Timeout`.
 
-Requests that return a value rather than a subscription, such as `historical_data(..).fetch()` or `head_timestamp`, are bounded client-wide instead: set `Client::builder().one_shot_timeout(duration)`, and such a request that TWS hasn't answered in time fails with `Error::Timeout`.
+Requests that return a value rather than a subscription, such as `historical_data(..).fetch()` or `head_timestamp`, are bounded client-wide instead: such a request that TWS hasn't answered in time fails with `Error::Timeout`. The bound is 30 minutes for historical downloads (bars, ticks, histograms, `head_timestamp`, schedules, news headlines) and 30 seconds for the rest; `Client::builder().one_shot_timeout(duration)` sets one bound for all, and `no_one_shot_timeout()` lets requests answered on their own request id wait without a limit (see the [6.0 migration guide](docs/migration-6.0.md#request-id-one-shots-time-out-by-default-30-s-for-a-lookup-30-minutes-for-a-download)).
 
 Explore the [Subscription documentation](https://docs.rs/ibapi/latest/ibapi/subscriptions/struct.Subscription.html) for more details.
 
@@ -487,7 +488,7 @@ fn main() {
                 }
                 Ok(OrderUpdate::OpenOrder(data)) => {
                     println!("Open Order {}: {} {}",
-                             data.order_id, data.order.action, data.contract.symbol);
+                             data.order.order_id, data.order.action, data.contract.symbol);
                 }
                 Ok(OrderUpdate::ExecutionData(exec)) => {
                     println!("Execution: {} shares @ {}",
@@ -553,7 +554,7 @@ async fn main() {
                 }
                 Ok(OrderUpdate::OpenOrder(data)) => {
                     println!("Open Order {}: {} {}",
-                             data.order_id, data.order.action, data.contract.symbol);
+                             data.order.order_id, data.order.action, data.contract.symbol);
                 }
                 Ok(OrderUpdate::ExecutionData(exec)) => {
                     println!("Execution: {} shares @ {}",
@@ -609,8 +610,9 @@ They arrive as `SubscriptionItem::Notice` only on the subscription returned by t
 TWS emits two flavors of notification alongside subscription data. Routing depends on whether a notice carries a `request_id`, not on its code alone:
 
 - **Per-subscription notices** — warnings in the 2100..=2199 band and order-cancel code 202 that carry a `request_id` mapping back to a specific subscription. They arrive on that subscription as `SubscriptionItem::Notice(_)`; the stream stays open.
-  - **Scanner "no items retrieved"** — an empty scan (common before regular hours) reports error code 165 with that text. A scanner subscription delivers it as `SubscriptionItem::Notice(_)` and stays open; later batches, including empty ones, still arrive. The notice's `category()` is still `Error`, so don't end a scanner loop on `!notice.is_informational()` alone. On other requests, and with any other text, 165 still ends the stream.
+  - **Code 165, "Historical Market Data Service query message"** — a warning on any request: TWS goes on with the query. It reports an empty scan ("no items retrieved", common before regular hours), a bond scan's partial result ("10 out of 18957 items retrieved"), and the data farm connecting before historical bars. A subscription delivers it as `SubscriptionItem::Notice(_)` and stays open.
 - **Globally routed notices** — connectivity codes 1100/1101/1102 and farm-status codes (2103–2108, 2119, 2157, 2158 — inside the 2100 band, but sent without a `request_id`) are not delivered to any subscription; subscribe via [`Client::notice_stream()`](https://docs.rs/ibapi/latest/ibapi/struct.Client.html#method.notice_stream) instead.
+  - **Code 100, "Max rate of messages per second has been exceeded"** — delivered here although its frame carries an id, and `Notice::request_id` is `None`. On the paper Gateway the id was the wire type of the message that went over the rate (contract details and market data type requests), not a request or an order; the client reads every code-100 id that way. With the gateway set to reject messages above the rate, TWS sends one per breach and closes the connection after the third.
 
 ### Per-subscription notices
 
@@ -635,6 +637,7 @@ fn main() {
         match item {
             Ok(SubscriptionItem::Data(bar))    => println!("bar: {bar:?}"),
             Ok(SubscriptionItem::Notice(note)) => eprintln!("notice: {note}"),
+            Ok(SubscriptionItem::Gap(gap))     => eprintln!("items missing: {gap}"),
             Err(e)                             => { eprintln!("error: {e}"); break; }
         }
     }
@@ -661,6 +664,7 @@ async fn main() {
         match item {
             Ok(SubscriptionItem::Data(bar))    => println!("bar: {bar:?}"),
             Ok(SubscriptionItem::Notice(note)) => eprintln!("notice: {note}"),
+            Ok(SubscriptionItem::Gap(gap))     => eprintln!("items missing: {gap}"),
             Err(e)                             => { eprintln!("error: {e}"); break; }
         }
     }
@@ -673,10 +677,10 @@ Pick the iterator/stream shape based on whether the call site cares about notice
 
 | Want                                  | Sync                            | Async                          |
 |---------------------------------------|---------------------------------|--------------------------------|
-| **Data only** (notices logged at warn) | `subscription.iter_data()` / `next_data()` | `subscription.filter_data()` (then `.next().await`) |
+| **Data only** (notices and gaps logged at warn) | `subscription.iter_data()` / `next_data()` | `subscription.filter_data()` (then `.next().await`) |
 | **Data + notices** (full visibility)   | `subscription.iter()` / `next()` | `subscription.next().await` (matches on `SubscriptionItem`) |
 
-Most call sites (downstream business logic, indicators, paper-trading loops) want `iter_data()` / `filter_data()` — notices are observability concerns and already log at `warn!`. UI status indicators, custom logging, and audit pipelines match on `SubscriptionItem::Data` vs `SubscriptionItem::Notice` directly.
+Most call sites (downstream business logic, indicators, paper-trading loops) want `iter_data()` / `filter_data()` — notices are observability concerns and already log at `warn!`. UI status indicators, custom logging, and audit pipelines match on `SubscriptionItem::Data` vs `SubscriptionItem::Notice` directly. A `SubscriptionItem::Gap` says the client lost items from the stream (the consumer fell behind, or the transport reconnected): resync any state built from earlier items.
 
 ### Handshake-time notices
 
@@ -684,7 +688,7 @@ Farm-status codes typically arrive *before* `Client::connect` returns, so a `not
 
 ```rust
 use ibapi::client::blocking::Client;
-use ibapi::ConnectivityStatus;
+use ibapi::notices::{ConnectivityStatus, NoticeEvent};
 
 fn main() {
     let (client, notices) = Client::builder()
@@ -693,14 +697,19 @@ fn main() {
         .connect_with_notice_stream()
         .expect("connection failed");
 
-    for n in notices.iter() {
+    for event in notices.iter() {
+        // The client's own events: a gap (reconnect) or a frame it could not deliver.
+        let NoticeEvent::Notice(n) = event else {
+            println!("client: {event}");
+            continue;
+        };
         match n.connectivity_status() {
             // Data-farm sub-state, refined from the 2100..=2199 warning band.
             Some(ConnectivityStatus::Ok) => println!("farm online: {n}"),
             Some(ConnectivityStatus::Broken) => println!("farm down: {n}"),
             Some(ConnectivityStatus::Inactive | ConnectivityStatus::Connecting) => println!("farm idle: {n}"),
-            // Connectivity codes 1100/1101/1102 and everything else.
-            None if n.is_system_message() => println!("connectivity: {n}"),
+            // System codes (1100/1101/1102/1104/1300) and everything else.
+            None if n.is_system_message() => println!("system: {n}"),
             None => println!("notice: {n}"),
         }
     }
@@ -836,6 +845,7 @@ fn main() {
             match item {
                 Ok(SubscriptionItem::Data(bar)) => println!("bar: {bar:?}"),
                 Ok(SubscriptionItem::Notice(note)) => eprintln!("notice: {note}"),
+                Ok(SubscriptionItem::Gap(gap)) => eprintln!("items missing: {gap}"),
                 Err(e) if e.is_connection_lost() => {
                     eprintln!("Connection lost. Resubscribing after the reconnect...");
                     continue 'outer;
@@ -850,6 +860,21 @@ fn main() {
     }
 }
 ```
+
+## Supported Versions
+
+We support the current major release and the one before it.
+
+| Version | Branch | Support |
+|---|---|---|
+| 6.x | `main` | Features and fixes |
+| 5.x | `release/5.x` | Critical fixes |
+| ≤ 4.x | — | Not maintained |
+
+Critical fixes cover security issues, data loss or corruption, and order-handling bugs (wrong
+side, size or price). When a new major ships, the outgoing major moves to critical fixes on its
+own `release/` branch and the one before it is no longer maintained. For example, when 7.0
+ships, 6.x moves to `release/6.x` and 5.x is not maintained.
 
 ## Contributions
 

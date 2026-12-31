@@ -39,13 +39,13 @@ The crate enforces that at least one of the two features is enabled; both may be
 ```toml
 [dependencies]
 # Default async client
-ibapi = "5.7"
+ibapi = "6.3"
 
 # Sync-only (disable defaults)
-ibapi = { version = "5.7", default-features = false, features = ["sync"] }
+ibapi = { version = "6.3", default-features = false, features = ["sync"] }
 
 # Async + blocking together
-ibapi = { version = "5.7", default-features = false, features = ["sync", "async"] }
+ibapi = { version = "6.3", default-features = false, features = ["sync", "async"] }
 ```
 
 ## Testing with Features
@@ -65,6 +65,14 @@ cargo test --all-features
 
 Apply the same pattern to `cargo clippy` and other verification commands.
 
+## WASI
+
+The async client builds for `wasm32-wasip2`. tokio's `net` and `rt-multi-thread` are unavailable there, so `Cargo.toml` enables them only off wasm, and the client has no built-in TCP socket: open the stream with `ClientBuilder::connector` and run on a current-thread runtime. `examples/wasi` is a standalone crate that does this with tokio's `TcpStream` under `--cfg tokio_unstable`; CI's `wasm32-wasip2` job builds it.
+
+```bash
+cargo clippy --lib --target wasm32-wasip2 --no-default-features --features async -- -D warnings
+```
+
 ## Key Differences
 
 ### Sync Mode
@@ -72,7 +80,7 @@ Apply the same pattern to `cargo clippy` and other verification commands.
 - Crossbeam channels for communication
 - Blocking I/O operations
 - Returns `Result<T, Error>`
-- Subscriptions implement `Iterator`
+- Subscriptions implement `IntoIterator` (by value and by reference) and offer `iter()`, `iter_data()` and `next()`
 
 ### Async Mode
 - Uses the `tokio` runtime

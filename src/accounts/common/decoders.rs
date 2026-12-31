@@ -45,12 +45,13 @@ pub(crate) fn decode_account_update_time(message: &ResponseMessage) -> Result<Ac
 
 pub(crate) fn decode_server_time_proto(proto: crate::proto::CurrentTime) -> Result<OffsetDateTime, Error> {
     let timestamp = proto.current_time.unwrap_or(0);
-    OffsetDateTime::from_unix_timestamp(timestamp).map_err(|e| Error::parse_proto("current_time", e.to_string()))
+    OffsetDateTime::from_unix_timestamp(timestamp).map_err(|e| Error::invalid_value(timestamp.to_string(), e.to_string()).in_field("current_time"))
 }
 
 pub(crate) fn decode_server_time_millis_proto(proto: crate::proto::CurrentTimeInMillis) -> Result<OffsetDateTime, Error> {
     let millis = proto.current_time_in_millis.unwrap_or(0);
-    OffsetDateTime::from_unix_timestamp_nanos(millis as i128 * 1_000_000).map_err(|e| Error::parse_proto("current_time_in_millis", e.to_string()))
+    OffsetDateTime::from_unix_timestamp_nanos(millis as i128 * 1_000_000)
+        .map_err(|e| Error::invalid_value(millis.to_string(), e.to_string()).in_field("current_time_in_millis"))
 }
 
 pub(crate) fn decode_managed_accounts_proto(p: crate::proto::ManagedAccounts) -> Result<Vec<String>, Error> {
@@ -161,7 +162,7 @@ pub(crate) fn decode_family_codes_proto(p: crate::proto::FamilyCodes) -> Result<
     Ok(p.family_codes
         .into_iter()
         .map(|c| FamilyCode {
-            account_id: c.account_id.unwrap_or_default(),
+            account: c.account_id.unwrap_or_default(),
             family_code: c.family_code.unwrap_or_default(),
         })
         .collect())
@@ -177,9 +178,9 @@ pub(crate) fn decode_user_info_proto(p: crate::proto::UserInfo) -> Result<UserIn
     })
 }
 
-/// The `ReceiveFA` processor for `request_fa(fa_data_type)`. TWS answers on
+/// The `ReceiveFA` processor for `fa_config(fa_data_type)`. TWS answers on
 /// the shared channel with no request id, so a frame of another dataset is a
-/// concurrent `request_fa`'s answer: `Ok(None)`, and the caller reads on.
+/// concurrent `fa_config`'s answer: `Ok(None)`, and the caller reads on.
 pub(crate) fn receive_fa_for(fa_data_type: FaDataType) -> impl Fn(&crate::messages::ResponseMessage) -> Result<Option<FaConfig>, Error> {
     let decode = crate::common::request_helpers::expect_proto(decode_receive_fa_proto);
     move |message| {
@@ -191,7 +192,7 @@ pub(crate) fn receive_fa_for(fa_data_type: FaDataType) -> impl Fn(&crate::messag
 pub(crate) fn decode_receive_fa_proto(p: crate::proto::ReceiveFa) -> Result<FaConfig, Error> {
     let fa_data_type = p
         .fa_data_type
-        .ok_or_else(|| Error::Parse(0, String::new(), "missing fa_data_type in ReceiveFa".into()))
+        .ok_or_else(|| Error::invalid_field("fa_data_type", "missing in ReceiveFa"))
         .and_then(FaDataType::from_i32)?;
     Ok(FaConfig {
         fa_data_type,

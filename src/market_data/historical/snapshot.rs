@@ -64,7 +64,7 @@ impl StreamDecoder<HistoricalSnapshotUpdate> for HistoricalSnapshotUpdate {
                         .date
                         .as_deref()
                         .filter(|date| !date.is_empty())
-                        .ok_or_else(|| Error::parse_field("", "missing historical bar date"))?
+                        .ok_or_else(|| Error::invalid_field("date", "missing historical bar date"))?
                         .parse::<BarTimestamp>()?;
                     let optional_price = |value: Option<f64>| value.filter(|value| value.is_finite() && *value != f64::MAX);
                     bars.push(HistoricalSnapshotBar {
@@ -88,12 +88,14 @@ impl StreamDecoder<HistoricalSnapshotUpdate> for HistoricalSnapshotUpdate {
         }
     }
 
-    fn is_snapshot_end(&self) -> bool {
+    /// `End` carries the window TWS served, so the collect helpers keep it.
+    const SNAPSHOT_END_CARRIES_DATA: bool = true;
+
+    fn is_snapshot_end(&self, _context: &DecoderContext) -> bool {
         matches!(self, Self::End { .. })
     }
 
-    fn cancel_message(_server_version: i32, request_id: Option<i32>, _context: Option<&DecoderContext>) -> Result<Vec<u8>, Error> {
-        let id = request_id.ok_or_else(|| Error::InvalidArgument("historical snapshot requires request ID".into()))?;
-        common::encoders::encode_cancel_historical_data(id)
+    fn cancel_message(_server_version: i32, request_id: Option<i32>, _context: Option<&DecoderContext>) -> Result<Option<Vec<u8>>, Error> {
+        super::cancel_historical_data(request_id).map(Some)
     }
 }

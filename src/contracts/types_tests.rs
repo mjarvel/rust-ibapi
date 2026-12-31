@@ -1,6 +1,6 @@
 use super::*;
 use crate::common::test_utils::wire_enum::{check_wire_enum_rejects_unknown, check_wire_enum_round_trip};
-use time::macros::date;
+use time::macros::{date, datetime};
 use time::{Date, Month};
 
 /// Round-trip the `PartialEq<str>` / `PartialEq<&str>` impls in both
@@ -172,8 +172,14 @@ fn strike_new_rejects_non_positive_and_non_finite() {
 
 #[test]
 fn expiration_date_display_format() {
-    let d = ExpirationDate::new(2025, 3, 21);
+    let d = ExpirationDate::new(2025, 3, 21).unwrap();
     assert_eq!(format!("{}", d), "20250321");
+}
+
+#[test]
+fn expiration_date_accessors_return_components() {
+    let d = ExpirationDate::new(2025, 3, 21).unwrap();
+    assert_eq!((d.year(), d.month(), d.day()), (2025, 3, 21));
 }
 
 #[test]
@@ -188,7 +194,7 @@ fn expiration_date_days_until_friday_table() {
     assert_eq!(ExpirationDate::days_until_friday(Saturday), 6);
 }
 
-fn as_date(d: &ExpirationDate) -> Date {
+fn as_date(d: ExpirationDate) -> Date {
     let month = Month::try_from(d.month).expect("valid month");
     Date::from_calendar_date(d.year as i32, month, d.day).expect("valid date")
 }
@@ -196,7 +202,7 @@ fn as_date(d: &ExpirationDate) -> Date {
 #[test]
 fn expiration_date_next_friday_is_a_future_friday() {
     let nf = ExpirationDate::next_friday();
-    let date = as_date(&nf);
+    let date = as_date(nf);
     assert_eq!(date.weekday(), time::Weekday::Friday);
 
     let today = OffsetDateTime::now_utc().date();
@@ -207,7 +213,7 @@ fn expiration_date_next_friday_is_a_future_friday() {
 #[test]
 fn expiration_date_third_friday_is_a_friday_in_15_to_21() {
     let tf = ExpirationDate::third_friday_of_month();
-    let date = as_date(&tf);
+    let date = as_date(tf);
     assert_eq!(date.weekday(), time::Weekday::Friday);
     assert!((15..=21).contains(&date.day()), "third Friday day must be 15..=21, got {}", date.day());
 
@@ -247,32 +253,14 @@ fn third_friday_december_rolls_to_january_next_year() {
 
 #[test]
 fn contract_month_display_format() {
-    let m = ContractMonth::new(2025, 6);
+    let m = ContractMonth::new(2025, 6).unwrap();
     assert_eq!(format!("{}", m), "202506");
 }
 
 #[test]
-fn contract_month_front_is_current_or_next() {
-    let m = ContractMonth::front();
-    assert!((1..=12).contains(&m.month), "month must be 1..=12, got {}", m.month);
-
-    let now = OffsetDateTime::now_utc();
-    let cur_year = now.year() as u16;
-    let cur_month = now.month() as u8;
-    let cur_day = now.day();
-
-    let (expected_year, expected_month) = if cur_day > 15 {
-        if cur_month == 12 {
-            (cur_year + 1, 1)
-        } else {
-            (cur_year, cur_month + 1)
-        }
-    } else {
-        (cur_year, cur_month)
-    };
-
-    assert_eq!(m.year, expected_year);
-    assert_eq!(m.month, expected_month);
+fn contract_month_accessors_return_components() {
+    let m = ContractMonth::new(2025, 6).unwrap();
+    assert_eq!((m.year(), m.month()), (2025, 6));
 }
 
 #[test]
@@ -283,13 +271,6 @@ fn contract_month_next_quarter_is_quarterly() {
     let now = OffsetDateTime::now_utc();
     let cur_year = now.year() as u16;
     assert!(m.year == cur_year || m.year == cur_year + 1);
-}
-
-#[test]
-fn contract_month_front_from_branches() {
-    assert_eq!(format!("{}", ContractMonth::front_from(2025, 6, 10)), "202506");
-    assert_eq!(format!("{}", ContractMonth::front_from(2025, 6, 20)), "202507");
-    assert_eq!(format!("{}", ContractMonth::front_from(2025, 12, 31)), "202601");
 }
 
 #[test]
@@ -349,5 +330,399 @@ fn bond_identifier_variants_equality_and_match() {
     match c {
         BondIdentifier::Cusip(ref id) => assert_eq!(id.as_str(), "037833100"),
         BondIdentifier::Isin(_) => panic!("expected Cusip"),
+    }
+}
+
+#[test]
+fn expiration_date_new_checks_calendar() {
+    let cases: [(u16, u8, u8, Option<&str>); 9] = [
+        (2026, 12, 18, Some("20261218")),
+        (2024, 2, 29, Some("20240229")), // leap day
+        (9999, 12, 31, Some("99991231")),
+        (2025, 2, 29, None), // not a leap year
+        (2026, 4, 31, None),
+        (2026, 0, 1, None),
+        (2026, 13, 1, None),
+        (2026, 12, 0, None),
+        (10000, 1, 1, None), // wire form is a 4-digit year
+    ];
+    for (year, month, day, expected) in cases {
+        match (ExpirationDate::new(year, month, day), expected) {
+            (Ok(date), Some(text)) => assert_eq!(date.to_string(), text),
+            (Err(ValidationError::InvalidDate { value, .. }), None) => {
+                assert_eq!(value, format!("{year:04}-{month:02}-{day:02}"), "{year}-{month}-{day}")
+            }
+            (other, _) => panic!("{year}-{month}-{day}: got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn contract_month_new_checks_range() {
+    let cases: [(u16, u8, Option<&str>); 6] = [
+        (2026, 1, Some("202601")),
+        (2026, 12, Some("202612")),
+        (9999, 12, Some("999912")),
+        (2026, 0, None),
+        (2026, 13, None),
+        (10000, 1, None), // wire form is a 4-digit year
+    ];
+    for (year, month, expected) in cases {
+        match (ContractMonth::new(year, month), expected) {
+            (Ok(m), Some(text)) => assert_eq!(m.to_string(), text),
+            (Err(ValidationError::InvalidDate { value, .. }), None) => assert_eq!(value, format!("{year:04}-{month:02}"), "{year}-{month}"),
+            (other, _) => panic!("{year}-{month}: got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn expiration_date_from_str() {
+    let cases = [
+        ("20261218", Some(ExpirationDate::new(2026, 12, 18).unwrap())),
+        ("20240229", Some(ExpirationDate::new(2024, 2, 29).unwrap())), // leap day
+        ("20250229", None),                                            // not a leap year
+        ("20261340", None),                                            // month 13
+        ("20261200", None),                                            // day 0
+        ("202612", None),                                              // a month, not a date
+        ("2026121", None),
+        ("2026-12-18", None),
+        ("2026121a", None),
+        ("", None),
+    ];
+    for (input, expected) in cases {
+        match (input.parse::<ExpirationDate>(), expected) {
+            (Ok(date), Some(expected)) => assert_eq!(date, expected, "{input:?}"),
+            (Err(err), None) => assert_eq!(
+                err,
+                ValidationError::InvalidDate {
+                    value: input.to_owned(),
+                    expected: "YYYYMMDD"
+                },
+                "{input:?}"
+            ),
+            (other, _) => panic!("{input:?}: got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn contract_month_from_str() {
+    let cases = [
+        ("202612", Some(ContractMonth::new(2026, 12).unwrap())),
+        ("202601", Some(ContractMonth::new(2026, 1).unwrap())),
+        ("202600", None),
+        ("202613", None),
+        ("20261218", None),
+        ("2026a1", None),
+        ("", None),
+    ];
+    for (input, expected) in cases {
+        match (input.parse::<ContractMonth>(), expected) {
+            (Ok(month), Some(expected)) => assert_eq!(month, expected, "{input:?}"),
+            (Err(err), None) => assert_eq!(
+                err,
+                ValidationError::InvalidDate {
+                    value: input.to_owned(),
+                    expected: "YYYYMM"
+                },
+                "{input:?}"
+            ),
+            (other, _) => panic!("{input:?}: got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn expiry_from_str_is_strict() {
+    assert_eq!(
+        "20261218".parse::<Expiry>().unwrap(),
+        Expiry::Date(ExpirationDate::new(2026, 12, 18).unwrap())
+    );
+    assert_eq!("202612".parse::<Expiry>().unwrap(), Expiry::Month(ContractMonth::new(2026, 12).unwrap()));
+    for bad in ["", "2026", "20261340", "20261218 08:30:00 US/Central", "20430504 16:00 Europe/London"] {
+        assert!(
+            matches!(bad.parse::<Expiry>(), Err(ValidationError::InvalidDate { ref value, .. }) if value == bad),
+            "{bad:?}"
+        );
+    }
+}
+
+#[test]
+fn expiry_from_wire_is_lenient() {
+    // Contracts reach streaming paths; an unseen shape must not end the stream.
+    let cases = [
+        ("", None),
+        ("20261218", Some(Expiry::Date(ExpirationDate::new(2026, 12, 18).unwrap()))),
+        ("202612", Some(Expiry::Month(ContractMonth::new(2026, 12).unwrap()))),
+        (
+            "20430504 16:00 Europe/London",
+            Some(Expiry::Unknown("20430504 16:00 Europe/London".into())),
+        ),
+        ("20261340", Some(Expiry::Unknown("20261340".into()))),
+    ];
+    for (raw, expected) in cases {
+        assert_eq!(Expiry::from_wire(raw), expected, "{raw:?}");
+    }
+}
+
+#[test]
+fn expiry_accessors_match_their_variant() {
+    let date = ExpirationDate::new(2026, 12, 18).unwrap();
+    let month = ContractMonth::new(2026, 12).unwrap();
+    // (label, expiry, expected date(), expected month())
+    let cases = [
+        ("date", Expiry::Date(date), Some(date), None),
+        ("month", Expiry::Month(month), None, Some(month)),
+        ("unknown", Expiry::Unknown("2026Q4".into()), None, None),
+    ];
+    for (label, expiry, expected_date, expected_month) in cases {
+        assert_eq!(expiry.date(), expected_date, "{label}");
+        assert_eq!(expiry.month(), expected_month, "{label}");
+    }
+}
+
+#[test]
+fn expiry_display_is_the_wire_text() {
+    for raw in ["20261218", "202612", "20430504 16:00 Europe/London"] {
+        assert_eq!(Expiry::from_wire(raw).unwrap().to_string(), raw);
+    }
+}
+
+#[test]
+fn expiry_serde_is_the_wire_string() {
+    for raw in ["20261218", "202612", "20430504 16:00 Europe/London"] {
+        let expiry = Expiry::from_wire(raw).unwrap();
+        let json = serde_json::to_string(&expiry).expect("serialize");
+        assert_eq!(json, format!("\"{raw}\""));
+        assert_eq!(serde_json::from_str::<Expiry>(&json).expect("deserialize"), expiry);
+    }
+    assert!(serde_json::from_str::<Expiry>("\"\"").is_err());
+    assert_eq!(serde_json::from_str::<Option<Expiry>>("null").unwrap(), None);
+}
+
+#[test]
+fn contract_deserializes_unset_expiry_as_none() {
+    let mut json = serde_json::to_value(crate::contracts::Contract::default()).expect("serialize");
+    assert_eq!(json["last_trade_date_or_contract_month"], serde_json::Value::Null);
+
+    // (label, field value or None to drop the key, expected)
+    let cases = [
+        ("null", Some(serde_json::json!(null)), None),
+        ("5.x empty string", Some(serde_json::json!("")), None),
+        ("absent", None, None),
+        (
+            "date",
+            Some(serde_json::json!("20261218")),
+            Some(Expiry::Date(ExpirationDate::new(2026, 12, 18).unwrap())),
+        ),
+    ];
+    for (label, value, expected) in cases {
+        match value {
+            Some(value) => json["last_trade_date_or_contract_month"] = value,
+            None => {
+                json.as_object_mut().unwrap().remove("last_trade_date_or_contract_month");
+            }
+        }
+        let contract: crate::contracts::Contract = serde_json::from_value(json.clone()).expect(label);
+        assert_eq!(contract.last_trade_date_or_contract_month, expected, "{label}");
+    }
+}
+
+#[test]
+fn contract_deserializes_unset_strike_as_none() {
+    let mut json = serde_json::to_value(crate::contracts::Contract::default()).expect("serialize");
+    assert_eq!(json["strike"], serde_json::Value::Null);
+
+    // (label, field value or None to drop the key, expected)
+    let cases = [
+        ("null", Some(serde_json::json!(null)), None),
+        ("5.x unset", Some(serde_json::json!(0.0)), None),
+        ("5.x unset as an integer", Some(serde_json::json!(0)), None),
+        ("absent", None, None),
+        ("strike", Some(serde_json::json!(150.0)), Some(150.0)),
+    ];
+    for (label, value, expected) in cases {
+        match value {
+            Some(value) => json["strike"] = value,
+            None => {
+                json.as_object_mut().unwrap().remove("strike");
+            }
+        }
+        let contract: crate::contracts::Contract = serde_json::from_value(json.clone()).expect(label);
+        assert_eq!(contract.strike, expected, "{label}");
+    }
+}
+
+#[test]
+fn contract_strike_round_trips_through_serde() {
+    for strike in [None, Some(150.0), Some(0.5)] {
+        let contract = crate::contracts::Contract {
+            strike,
+            ..Default::default()
+        };
+        let json = serde_json::to_value(&contract).expect("serialize");
+        assert_eq!(json["strike"], serde_json::json!(strike), "{strike:?}");
+        assert_eq!(serde_json::from_value::<crate::contracts::Contract>(json).expect("deserialize"), contract);
+    }
+}
+
+#[test]
+fn contract_deserializes_5x_multiplier_text() {
+    let mut json = serde_json::to_value(crate::contracts::Contract::default()).expect("serialize");
+    assert_eq!(json["multiplier"], serde_json::Value::Null);
+
+    // (label, field value or None to drop the key, expected)
+    let cases = [
+        ("null", Some(serde_json::json!(null)), None),
+        ("absent", None, None),
+        ("5.x unset", Some(serde_json::json!("")), None),
+        ("5.x text", Some(serde_json::json!("100")), Some(100.0)),
+        ("5.x fractional text", Some(serde_json::json!("0.1")), Some(0.1)),
+        ("number", Some(serde_json::json!(50.0)), Some(50.0)),
+        ("integer", Some(serde_json::json!(1000)), Some(1000.0)),
+    ];
+    for (label, value, expected) in cases {
+        match value {
+            Some(value) => json["multiplier"] = value,
+            None => {
+                json.as_object_mut().unwrap().remove("multiplier");
+            }
+        }
+        let contract: crate::contracts::Contract = serde_json::from_value(json.clone()).expect(label);
+        assert_eq!(contract.multiplier, expected, "{label}");
+    }
+}
+
+#[test]
+fn contract_rejects_multiplier_text_that_is_not_a_number() {
+    // 5.x sent no multiplier for such text; 6.0 can't hold it.
+    for text in ["100x", "1,000", " 50"] {
+        let mut json = serde_json::to_value(crate::contracts::Contract::default()).expect("serialize");
+        json["multiplier"] = serde_json::json!(text);
+        let err = serde_json::from_value::<crate::contracts::Contract>(json).unwrap_err();
+        assert!(err.to_string().contains(&format!("multiplier {text:?} is not a number")), "{text}: {err}");
+    }
+}
+
+#[test]
+fn contract_multiplier_round_trips_through_serde() {
+    for multiplier in [None, Some(100.0), Some(0.1)] {
+        let contract = crate::contracts::Contract {
+            multiplier,
+            ..Default::default()
+        };
+        let json = serde_json::to_value(&contract).expect("serialize");
+        assert_eq!(json["multiplier"], serde_json::json!(multiplier), "{multiplier:?}");
+        assert_eq!(serde_json::from_value::<crate::contracts::Contract>(json).expect("deserialize"), contract);
+    }
+}
+
+/// A deserializer for one `Option<f64>` that, like bincode, isn't self-describing:
+/// `deserialize_any` fails.
+struct CompactOptionF64(Option<f64>);
+
+impl<'de> serde::Deserializer<'de> for CompactOptionF64 {
+    type Error = serde::de::value::Error;
+
+    fn deserialize_any<V: serde::de::Visitor<'de>>(self, _visitor: V) -> Result<V::Value, Self::Error> {
+        Err(serde::de::Error::custom("deserialize_any is not supported"))
+    }
+
+    fn deserialize_option<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        match self.0 {
+            None => visitor.visit_none(),
+            Some(value) => visitor.visit_some(serde::de::IntoDeserializer::<Self::Error>::into_deserializer(value)),
+        }
+    }
+
+    fn is_human_readable(&self) -> bool {
+        false
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf unit
+        unit_struct newtype_struct seq tuple tuple_struct map struct enum identifier ignored_any
+    }
+}
+
+#[test]
+fn multiplier_deserializer_reads_a_plain_option_from_a_compact_format() {
+    for multiplier in [None, Some(100.0), Some(0.1)] {
+        assert_eq!(
+            deserialize_optional_multiplier(CompactOptionF64(multiplier)).expect("compact"),
+            multiplier,
+            "{multiplier:?}"
+        );
+    }
+}
+
+#[test]
+fn expiration_date_and_contract_month_order_chronologically() {
+    assert!(ExpirationDate::new(2026, 12, 18).unwrap() < ExpirationDate::new(2027, 1, 15).unwrap());
+    assert!(ExpirationDate::new(2026, 3, 31).unwrap() < ExpirationDate::new(2026, 12, 1).unwrap());
+    assert!(ContractMonth::new(2026, 12).unwrap() < ContractMonth::new(2027, 1).unwrap());
+}
+
+#[test]
+fn trading_session_parses_open_and_closed() {
+    let cases = [
+        (
+            "overnight session",
+            "20261112:1700-20261113:1600",
+            TradingSession::Open {
+                start: datetime!(2026-11-12 17:00),
+                end: datetime!(2026-11-13 16:00),
+            },
+        ),
+        ("closed date", "20261114:CLOSED", TradingSession::Closed(date!(2026 - 11 - 14))),
+    ];
+    for (label, raw, expected) in cases {
+        assert_eq!(raw.parse::<TradingSession>().unwrap(), expected, "{label}");
+    }
+}
+
+#[test]
+fn trading_session_rejects_malformed_entries() {
+    let cases = [
+        ("pre-970 form, close without date", "20090507:0700-1830"),
+        ("no close", "20261113:0830"),
+        ("short date", "2026111:0830-20261113:1600"),
+        ("hour out of range", "20261113:2500-20261113:1600"),
+        ("invalid closed date", "20261332:CLOSED"),
+        ("unknown keyword", "20261113:OPEN"),
+    ];
+    for (label, raw) in cases {
+        let err = raw.parse::<TradingSession>().unwrap_err();
+        assert!(matches!(&err, Error::Parse { value, .. } if value == raw), "{label}: {err:?}");
+    }
+}
+
+mod contract_id {
+    use super::*;
+
+    #[test]
+    fn value_and_display_are_the_raw_id() {
+        let cases = [("typical", 12345), ("zero", 0), ("negative", -1), ("max", i32::MAX)];
+        for (label, raw) in cases {
+            let id = ContractId::from(raw);
+            assert_eq!(id.value(), raw, "{label}");
+            assert_eq!(id.to_string(), raw.to_string(), "{label}");
+        }
+    }
+
+    #[test]
+    fn converts_both_ways() {
+        let raw = 12345;
+        assert_eq!(ContractId::from(raw), ContractId(raw));
+        assert_eq!(ContractId::from(&raw), ContractId(raw));
+        let back: i32 = ContractId(raw).into();
+        assert_eq!(back, raw);
+    }
+
+    #[test]
+    fn is_send_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<ContractId>();
     }
 }

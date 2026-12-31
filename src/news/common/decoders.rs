@@ -1,7 +1,7 @@
 use time::macros::format_description;
 use time::{OffsetDateTime, PrimitiveDateTime};
 
-use super::super::{ArticleType, BulletinType, NewsArticle, NewsArticleBody, NewsBulletin, NewsProvider};
+use super::super::{ArticleType, BulletinType, NewsArticleBody, NewsBulletin, NewsHeadline, NewsProvider};
 use crate::messages::ResponseMessage;
 use crate::Error;
 
@@ -26,8 +26,17 @@ pub(in crate::news) fn decode_news_bulletin(message: &ResponseMessage) -> Result
     decode_news_bulletin_proto(message.proto()?)
 }
 
-pub(in crate::news) fn decode_historical_news(message: &ResponseMessage) -> Result<NewsArticle, Error> {
+pub(in crate::news) fn decode_historical_news(message: &ResponseMessage) -> Result<NewsHeadline, Error> {
     decode_historical_news_proto(message.proto()?)
+}
+
+/// The `has_more` flag of `historicalNewsEnd`.
+pub(in crate::news) fn decode_historical_news_end(message: &ResponseMessage) -> Result<bool, Error> {
+    Ok(decode_historical_news_end_proto(message.proto()?))
+}
+
+pub(crate) fn decode_historical_news_end_proto(p: crate::proto::HistoricalNewsEnd) -> bool {
+    p.has_more.unwrap_or_default()
 }
 
 /// Parses a `HistoricalNews` `time`: zone-less UTC `YYYY-MM-DD HH:MM:SS.f`
@@ -57,17 +66,17 @@ fn try_time_from_millis(millis: i64) -> Option<OffsetDateTime> {
     }
 }
 
-pub(in crate::news) fn decode_tick_news(message: &ResponseMessage) -> Result<NewsArticle, Error> {
+pub(in crate::news) fn decode_tick_news(message: &ResponseMessage) -> Result<NewsHeadline, Error> {
     decode_tick_news_proto(message.proto()?)
 }
 
-pub(crate) fn decode_tick_news_proto(p: crate::proto::TickNews) -> Result<NewsArticle, Error> {
-    Ok(NewsArticle {
+pub(crate) fn decode_tick_news_proto(p: crate::proto::TickNews) -> Result<NewsHeadline, Error> {
+    Ok(NewsHeadline {
         time: p.timestamp.and_then(try_time_from_millis),
         provider_code: p.provider_code.unwrap_or_default(),
         article_id: p.article_id.unwrap_or_default(),
         headline: p.headline.unwrap_or_default(),
-        extra_data: p.extra_data.unwrap_or_default(),
+        extra_data: p.extra_data.filter(|value| !value.is_empty()),
     })
 }
 
@@ -82,30 +91,21 @@ pub(crate) fn decode_news_bulletin_proto(p: crate::proto::NewsBulletin) -> Resul
 
 pub(crate) fn decode_news_article_proto(p: crate::proto::NewsArticle) -> Result<NewsArticleBody, Error> {
     Ok(NewsArticleBody {
-        article_type: decode_article_type(p.article_type.unwrap_or_default())?,
+        // Absent is `Text` (code 0), as in the reference client.
+        article_type: ArticleType::from(p.article_type.unwrap_or_default()),
         article_text: p.article_text.unwrap_or_default(),
     })
 }
 
-// One-shot path, so closed: an unknown code fails the call rather than reading as `Text`.
-// Absent is `Text` (code 0), as in the reference client. Same table as `From<i32> for
-// ArticleType`, minus its coercion.
-fn decode_article_type(code: i32) -> Result<ArticleType, Error> {
-    match code {
-        0 => Ok(ArticleType::Text),
-        1 => Ok(ArticleType::Binary),
-        _ => Err(Error::parse_proto("article_type", format!("unknown article type code {code}"))),
-    }
-}
-
-pub(crate) fn decode_historical_news_proto(p: crate::proto::HistoricalNews) -> Result<NewsArticle, Error> {
-    Ok(NewsArticle {
+pub(crate) fn decode_historical_news_proto(p: crate::proto::HistoricalNews) -> Result<NewsHeadline, Error> {
+    Ok(NewsHeadline {
         // Absent or empty (the reference client's default) is unset without a warning.
         time: p.time.as_deref().filter(|t| !t.is_empty()).and_then(try_parse_time_as_utc),
         provider_code: p.provider_code.unwrap_or_default(),
         article_id: p.article_id.unwrap_or_default(),
         headline: p.headline.unwrap_or_default(),
-        extra_data: String::new(),
+        // `HistoricalNews` has no such field.
+        extra_data: None,
     })
 }
 

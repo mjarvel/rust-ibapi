@@ -37,17 +37,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Request historical trade ticks from a specific time range
     let start_time = datetime!(2024-01-05 15:55 UTC);
     let end_time = datetime!(2024-01-05 16:00 UTC);
-    let number_of_ticks = 1000; // Max 1000 ticks per request
-
-    // `filter_data()` drops notices and yields `Result<_, Error>`; `?` propagates
-    // a mid-stream error instead of letting it masquerade as end-of-data.
-    let mut tick_subscription = client
-        .historical_ticks(&contract, number_of_ticks)
-        .starting(start_time)
-        .ending(end_time)
-        .trade()
-        .await?
-        .filter_data();
+    // `between` pages until it has every tick in the range
+    let ticks = client.historical_ticks(&contract).between(start_time, end_time).last().await?.ticks;
 
     println!("Time range: {} to {}", start_time, end_time);
     println!("\nTime                     | Price    | Size   | Exchange | Conditions");
@@ -59,18 +50,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut trades_by_exchange: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
 
     // Process all historical ticks
-    while let Some(tick) = tick_subscription.next().await {
-        let tick = tick?;
+    for tick in &ticks {
         tick_count += 1;
-        let size = tick.size.unwrap_or(0.0);
-        total_volume += size;
-        total_value += tick.price * size;
+        total_volume += tick.size;
+        total_value += tick.price * tick.size;
 
         // Count trades by exchange
         *trades_by_exchange.entry(tick.exchange.clone()).or_insert(0) += 1;
 
         // Format timestamp
-        let time_str = format!("{}", tick.timestamp);
+        let time_str = format!("{}", tick.time);
 
         // Format trade conditions
         let conditions = if tick.special_conditions.is_empty() {
@@ -80,12 +69,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
 
         println!(
-            "{} | ${:7.2} | {:>6} | {:8} | {}",
-            time_str,
-            tick.price,
-            fmt_size(tick.size),
-            tick.exchange,
-            conditions
+            "{} | ${:7.2} | {:6.0} | {:8} | {}",
+            time_str, tick.price, tick.size, tick.exchange, conditions
         );
 
         // Show running statistics every 50 ticks
@@ -118,26 +103,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Example 2: Get most recent trades (no start time)
     println!("\n\nExample 2: Most recent {} trades", 20);
-    let mut recent_trades = client.historical_ticks(&contract, 20).trade().await?.filter_data();
+    let recent_trades = client
+        .historical_ticks(&contract)
+        .ending(time::OffsetDateTime::now_utc())
+        .count(20)
+        .last()
+        .await?;
 
     println!("\nTime                     | Price    | Size");
     println!("-------------------------|----------|------");
 
     let mut recent_count = 0;
-    while let Some(tick) = recent_trades.next().await {
-        let tick = tick?;
+    for tick in &recent_trades {
         recent_count += 1;
-        let time_str = format!("{}", tick.timestamp);
-        println!("{} | ${:7.2} | {:>5}", time_str, tick.price, fmt_size(tick.size));
+        let time_str = format!("{}", tick.time);
+        println!("{} | ${:7.2} | {:5.0}", time_str, tick.price, tick.size);
     }
 
     println!("\nRetrieved {} recent trades", recent_count);
     println!("\nExample completed!");
     Ok(())
-}
-
-/// `None` means TWS reported no size for the tick — show that rather than
-/// silently printing a zero.
-fn fmt_size(size: Option<f64>) -> String {
-    size.map_or_else(|| "n/a".to_string(), |s| format!("{s:.0}"))
 }

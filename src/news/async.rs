@@ -3,8 +3,10 @@
 use super::common::{self, decoders, encoders};
 use super::*;
 use crate::client::{ClientRequestBuilders, SubscriptionBuilderExt};
-use crate::common::request_helpers::{self, expect_proto};
+use crate::common::request_helpers::{self, expect_proto, OneShotKind};
+use crate::common::retry::retry_on_connection_reset;
 use crate::contracts::Contract;
+use crate::contracts::ContractId;
 use crate::messages::OutgoingMessages;
 use crate::subscriptions::Subscription;
 use crate::{Client, Error};
@@ -41,85 +43,75 @@ impl Client {
 
     /// Subscribes to IB's News Bulletins.
     ///
+    /// # Arguments
+    ///
+    /// * `all_messages` - [`AllMessages::Yes`] returns all the existing bulletins for the current day; [`AllMessages::No`] only the new bulletins.
+    ///
     /// # Examples
     ///
     /// ```no_run
+    /// use ibapi::news::AllMessages;
     /// use ibapi::prelude::*;
     ///
     /// #[tokio::main]
     /// async fn main() {
     ///     let client = Client::connect("127.0.0.1:4002", 100).await.expect("connection failed");
-    ///     let subscription = client.news_bulletins(true).await.expect("news_bulletins failed");
+    ///     let subscription = client.news_bulletins(AllMessages::Yes).await.expect("news_bulletins failed");
     ///     let mut bulletins = subscription.filter_data();
     ///     while let Some(bulletin) = bulletins.next().await {
     ///         println!("{bulletin:?}");
     ///     }
     /// }
     /// ```
-    pub async fn news_bulletins(&self, all_messages: bool) -> Result<Subscription<NewsBulletin>, Error> {
+    pub async fn news_bulletins(&self, all_messages: AllMessages) -> Result<Subscription<NewsBulletin>, Error> {
         let request = encoders::encode_request_news_bulletins(all_messages)?;
         self.subscription().send_shared(OutgoingMessages::RequestNewsBulletins, request).await
     }
 
-    /// Requests historical news headlines.
+    /// Starts a historical news request for a contract: the newest headlines from
+    /// `provider_codes`, narrowed with [`before`](HistoricalNewsBuilder::before) or
+    /// [`since`](HistoricalNewsBuilder::since) and sized with
+    /// [`limit`](HistoricalNewsBuilder::limit). Send it with
+    /// [`page`](HistoricalNewsBuilder::page) for the headlines and TWS's `has_more` flag, or
+    /// [`subscribe`](HistoricalNewsBuilder::subscribe) to stream them.
     ///
     /// # Arguments
     ///
     /// * `contract_id`    - Contract ID of ticker. See [contract_details](Client::contract_details) for how to retrieve contract ID.
-    /// * `provider_codes` - A list of provider codes.
-    /// * `start_time`     - Marks the (exclusive) start of the date range.
-    /// * `end_time`       - Marks the (inclusive) end of the date range.
-    /// * `total_results`  - The maximum number of headlines to fetch (1 – 300). TWS returns at most 300 for a
-    ///   larger value, without a notice, and rejects 0 with error 321 (live: 2026-11-05).
+    /// * `provider_codes` - The provider codes to search, from [news_providers](Client::news_providers).
     ///
     /// # Examples
     ///
     /// ```no_run
     /// use ibapi::prelude::*;
-    /// use time::macros::datetime;
     ///
     /// #[tokio::main]
-    /// async fn main() {
-    ///     let client = Client::connect("127.0.0.1:4002", 100).await.expect("connection failed");
+    /// async fn main() -> Result<(), ibapi::Error> {
+    ///     let client = Client::connect("127.0.0.1:4002", 100).await?;
     ///
-    ///     let subscription = client
-    ///         .historical_news(
-    ///             8314, // IBM
-    ///             &["BRFG"],
-    ///             datetime!(2025-01-01 0:00 UTC),
-    ///             datetime!(2025-01-31 23:59 UTC),
-    ///             10,
-    ///         )
-    ///         .await
-    ///         .expect("historical_news failed");
-    ///
-    ///     let mut articles = subscription.filter_data();
-    ///     while let Some(article) = articles.next().await {
-    ///         println!("{article:?}");
+    ///     let page = client.historical_news(265598, &["DJ-N", "BRFG"]).limit(10).page().await?; // AAPL
+    ///     for headline in &page.headlines {
+    ///         println!("{:?}: {}", headline.time, headline.headline);
     ///     }
+    ///     Ok(())
     /// }
     /// ```
-    // Flat by design (#901): all five arguments are required with no meaningful default, so a
-    // builder would buy nothing over positional args (docs/rules/style/param-budget.md).
-    pub async fn historical_news(
-        &self,
-        contract_id: i32,
-        provider_codes: &[&str],
-        start_time: OffsetDateTime,
-        end_time: OffsetDateTime,
-        total_results: u16,
-    ) -> Result<Subscription<NewsArticle>, Error> {
-        let builder = self.request();
-        let request =
-            encoders::encode_request_historical_news(builder.request_id(), contract_id, provider_codes, start_time, end_time, total_results)?;
-        builder.send(request).await
+    pub fn historical_news<'a>(&'a self, contract_id: impl Into<ContractId>, provider_codes: &'a [&'a str]) -> HistoricalNewsBuilder<'a, Self> {
+        HistoricalNewsBuilder::new(self, contract_id, provider_codes)
     }
 
     /// Requests news article body
     ///
-    /// # Errors
+    /// # Arguments
     ///
-    /// [`Error::Parse`] if TWS reports an article type other than text (`0`) or binary (`1`).
+    /// * `provider_code` - Short code indicating news provider, e.g. FLY.
+    /// * `article_id`    - ID of the specific article.
+    ///
+    /// An article type this version doesn't model comes back as [`ArticleType::Unknown`], with
+    /// `article_text` as TWS sent it.
+    ///
+    /// # Errors
+    /// [`Error::Timeout`] if TWS hasn't answered within the client's one-shot bound; see [`one_shot_timeout`](crate::ClientBuilder::one_shot_timeout).
     ///
     /// # Examples
     ///
@@ -147,6 +139,11 @@ impl Client {
 
     /// Subscribe to news for a specific contract
     ///
+    /// # Arguments
+    ///
+    /// * `contract`       - Contract for which news is being requested.
+    /// * `provider_codes` - Short codes indicating news providers, e.g. DJ-N.
+    ///
     /// # Examples
     ///
     /// ```no_run
@@ -163,7 +160,7 @@ impl Client {
     ///     }
     /// }
     /// ```
-    pub async fn contract_news(&self, contract: &Contract, provider_codes: &[&str]) -> Result<Subscription<NewsArticle>, Error> {
+    pub async fn contract_news(&self, contract: &Contract, provider_codes: &[&str]) -> Result<Subscription<NewsHeadline>, Error> {
         let builder = self.request();
         let request = encoders::encode_contract_news_request(builder.request_id(), contract, provider_codes)?;
         builder
@@ -172,6 +169,12 @@ impl Client {
     }
 
     /// Subscribe to broad tape news
+    ///
+    /// # Arguments
+    ///
+    /// * `provider_code` - Short code of a broad tape news source, e.g. BRFG. Not every code
+    ///   `news_providers` lists is one: TWS answers 321 for `DJ-N` (live: 2026-12-02, paper; see
+    ///   `docs/wire-facts/news.md#ticknews-through-reqmktdata-on-a-news-contract`).
     ///
     /// # Examples
     ///
@@ -188,13 +191,46 @@ impl Client {
     ///     }
     /// }
     /// ```
-    pub async fn broad_tape_news(&self, provider_code: &str) -> Result<Subscription<NewsArticle>, Error> {
+    pub async fn broad_tape_news(&self, provider_code: &str) -> Result<Subscription<NewsHeadline>, Error> {
         let builder = self.request();
         let request = encoders::encode_broad_tape_news_request(builder.request_id(), provider_code)?;
         builder
             .send_with_context(request, common::tick_news_context(self.decoder_context()))
             .await
     }
+}
+
+/// The headline stream behind [`HistoricalNewsBuilder::subscribe`].
+pub(super) async fn historical_news_subscription(request: &HistoricalNewsBuilder<'_, Client>) -> Result<Subscription<NewsHeadline>, Error> {
+    let builder = request.client.request();
+    let message = request.encode(builder.request_id())?;
+    builder.send(message).await
+}
+
+/// The page behind [`HistoricalNewsBuilder::page`].
+pub(super) async fn historical_news_page(request: &HistoricalNewsBuilder<'_, Client>) -> Result<HistoricalNewsPage, Error> {
+    let client = request.client;
+    let deadline = request_helpers::one_shot_deadline(client, OneShotKind::Download);
+    retry_on_connection_reset(client, deadline, || async {
+        request_helpers::check_deadline(deadline)?;
+        let builder = client.request();
+        let message = request.encode(builder.request_id())?;
+        let mut subscription = builder.send::<HistoricalNewsFrame>(message).await?;
+
+        // Only the end frame carries `has_more` and proves the page is
+        // complete, so a close before it is an error.
+        let mut page = HistoricalNewsPage::default();
+        loop {
+            match request_helpers::next_frame(&mut subscription, deadline).await? {
+                HistoricalNewsFrame::Headline(headline) => page.headlines.push(headline),
+                HistoricalNewsFrame::End { has_more } => {
+                    page.has_more = has_more;
+                    return Ok(page);
+                }
+            }
+        }
+    })
+    .await
 }
 
 #[cfg(test)]

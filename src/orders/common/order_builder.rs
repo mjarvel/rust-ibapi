@@ -28,7 +28,7 @@
 //!   build the [`Order`](crate::orders::Order) here and submit via the lower-level
 //!   `place_order` / `submit_order` methods on [`Client`](crate::Client). For BYO-id
 //!   with the fluent builder,
-//!   [`OrderBuilder::build_order`](crate::orders::OrderBuilder::build_order)
+//!   [`OrderBuilder::build`](crate::orders::OrderBuilder::build)
 //!   returns the bare [`Order`](crate::orders::Order) without submitting.
 //! - **Offline construction**: tests, fixtures, or examples that illustrate order shapes
 //!   without a live connection.
@@ -45,11 +45,15 @@
 //! trailing stop limit, pegged to stock or benchmark) are only on the builder. The 4-argument
 //! functions left here take two prices in the fluent builder's order (`discretionary`,
 //! `trailing_stop`, `pegged_to_midpoint`) or arguments of distinct types (`volatility`,
-//! `limit_order_with_manual_order_time`).
+//! `limit_order_with_manual_order_time`, `attach_adjustable_stop`).
 
+use crate::builder::ValidationError;
+use crate::orders::builder::types::Price;
 use crate::orders::builder::validation::validate_bracket_prices;
-use crate::orders::builder::{BracketPrices, Price, TrailBy, ValidationError};
-use crate::orders::{Action, OcaType, Order, OrderComboLeg, OrderId, TagValue, TimeInForce, VolatilityType};
+use crate::orders::builder::{BracketPrices, TrailBy};
+use crate::orders::{Action, AdjustableTrailingUnit, OcaType, Order, OrderComboLeg, OrderId, OrderType, TagValue, TimeInForce, VolatilityType};
+use crate::ToField;
+use time::OffsetDateTime;
 
 /// An auction order is entered into the electronic trading system during the pre-market opening period for execution at the
 /// Calculated Opening Price (COP). If your order is not filled on the open, the order is re-submitted as a limit order with
@@ -59,16 +63,16 @@ use crate::orders::{Action, OcaType, Order, OrderComboLeg, OrderId, TagValue, Ti
 /// # Examples
 ///
 /// ```
-/// use ibapi::orders::{order_builder, Action};
+/// use ibapi::orders::{order_builder, Action, OrderType};
 ///
 /// let order = order_builder::at_auction(Action::Buy, 100.0, 50.0);
-/// assert_eq!(order.order_type, "MTL");
+/// assert_eq!(order.order_type, Some(OrderType::MarketToLimit));
 /// ```
 pub fn at_auction(action: Action, quantity: f64, price: f64) -> Order {
     Order {
         action,
         tif: TimeInForce::Auction,
-        order_type: "MTL".to_owned(),
+        order_type: Some(OrderType::MarketToLimit),
         total_quantity: quantity,
         limit_price: Some(price),
         ..Order::default()
@@ -82,15 +86,15 @@ pub fn at_auction(action: Action, quantity: f64, price: f64) -> Order {
 /// # Examples
 ///
 /// ```
-/// use ibapi::orders::{order_builder, Action};
+/// use ibapi::orders::{order_builder, Action, OrderType};
 ///
 /// let order = order_builder::discretionary(Action::Buy, 100.0, 50.0, 0.10);
-/// assert_eq!(order.order_type, "LMT");
+/// assert_eq!(order.order_type, Some(OrderType::Limit));
 /// ```
 pub fn discretionary(action: Action, quantity: f64, price: f64, discretionary_amount: f64) -> Order {
     Order {
         action,
-        order_type: "LMT".to_owned(),
+        order_type: Some(OrderType::Limit),
         total_quantity: quantity,
         limit_price: Some(price),
         discretionary_amt: discretionary_amount,
@@ -106,15 +110,15 @@ pub fn discretionary(action: Action, quantity: f64, price: f64, discretionary_am
 /// # Examples
 ///
 /// ```
-/// use ibapi::orders::{order_builder, Action};
+/// use ibapi::orders::{order_builder, Action, OrderType};
 ///
 /// let order = order_builder::market_order(Action::Buy, 100.0);
-/// assert_eq!(order.order_type, "MKT");
+/// assert_eq!(order.order_type, Some(OrderType::Market));
 /// ```
 pub fn market_order(action: Action, quantity: f64) -> Order {
     Order {
         action,
-        order_type: "MKT".to_owned(),
+        order_type: Some(OrderType::Market),
         total_quantity: quantity,
         ..Order::default()
     }
@@ -131,15 +135,15 @@ pub fn market_order(action: Action, quantity: f64) -> Order {
 /// # Examples
 ///
 /// ```
-/// use ibapi::orders::{order_builder, Action};
+/// use ibapi::orders::{order_builder, Action, OrderType};
 ///
 /// let order = order_builder::market_if_touched(Action::Buy, 100.0, 50.0);
-/// assert_eq!(order.order_type, "MIT");
+/// assert_eq!(order.order_type, Some(OrderType::MarketIfTouched));
 /// ```
 pub fn market_if_touched(action: Action, quantity: f64, price: f64) -> Order {
     Order {
         action,
-        order_type: "MIT".to_owned(),
+        order_type: Some(OrderType::MarketIfTouched),
         total_quantity: quantity,
         aux_price: Some(price),
         ..Order::default()
@@ -152,15 +156,15 @@ pub fn market_if_touched(action: Action, quantity: f64, price: f64) -> Order {
 /// # Examples
 ///
 /// ```
-/// use ibapi::orders::{order_builder, Action};
+/// use ibapi::orders::{order_builder, Action, OrderType};
 ///
 /// let order = order_builder::market_on_close(Action::Buy, 100.0);
-/// assert_eq!(order.order_type, "MOC");
+/// assert_eq!(order.order_type, Some(OrderType::MarketOnClose));
 /// ```
 pub fn market_on_close(action: Action, quantity: f64) -> Order {
     Order {
         action,
-        order_type: "MOC".to_owned(),
+        order_type: Some(OrderType::MarketOnClose),
         total_quantity: quantity,
         ..Order::default()
     }
@@ -173,15 +177,15 @@ pub fn market_on_close(action: Action, quantity: f64) -> Order {
 /// # Examples
 ///
 /// ```
-/// use ibapi::orders::{order_builder, Action};
+/// use ibapi::orders::{order_builder, Action, OrderType};
 ///
 /// let order = order_builder::market_on_open(Action::Buy, 100.0);
-/// assert_eq!(order.order_type, "MKT");
+/// assert_eq!(order.order_type, Some(OrderType::Market));
 /// ```
 pub fn market_on_open(action: Action, quantity: f64) -> Order {
     Order {
         action,
-        order_type: "MKT".to_owned(),
+        order_type: Some(OrderType::Market),
         total_quantity: quantity,
         tif: TimeInForce::OnOpen,
         ..Order::default()
@@ -196,15 +200,15 @@ pub fn market_on_open(action: Action, quantity: f64) -> Order {
 /// # Examples
 ///
 /// ```
-/// use ibapi::orders::{order_builder, Action};
+/// use ibapi::orders::{order_builder, Action, OrderType};
 ///
 /// let order = order_builder::midpoint_match(Action::Buy, 100.0);
-/// assert_eq!(order.order_type, "MKT");
+/// assert_eq!(order.order_type, Some(OrderType::Market));
 /// ```
 pub fn midpoint_match(action: Action, quantity: f64) -> Order {
     Order {
         action,
-        order_type: "MKT".to_owned(),
+        order_type: Some(OrderType::Market),
         total_quantity: quantity,
         ..Order::default()
     }
@@ -218,15 +222,15 @@ pub fn midpoint_match(action: Action, quantity: f64) -> Order {
 /// # Examples
 ///
 /// ```
-/// use ibapi::orders::{order_builder, Action};
+/// use ibapi::orders::{order_builder, Action, OrderType};
 ///
 /// let order = order_builder::midprice(Action::Buy, 100.0, Some(50.0));
-/// assert_eq!(order.order_type, "MIDPRICE");
+/// assert_eq!(order.order_type, Some(OrderType::Midprice));
 /// ```
 pub fn midprice(action: Action, quantity: f64, price_cap: Option<f64>) -> Order {
     Order {
         action,
-        order_type: "MIDPRICE".to_owned(),
+        order_type: Some(OrderType::Midprice),
         total_quantity: quantity,
         limit_price: price_cap,
         ..Order::default()
@@ -244,15 +248,15 @@ pub fn midprice(action: Action, quantity: f64, price_cap: Option<f64>) -> Order 
 /// # Examples
 ///
 /// ```
-/// use ibapi::orders::{order_builder, Action};
+/// use ibapi::orders::{order_builder, Action, OrderType};
 ///
 /// let order = order_builder::pegged_to_market(Action::Buy, 100.0, 0.05);
-/// assert_eq!(order.order_type, "PEG MKT");
+/// assert_eq!(order.order_type, Some(OrderType::PeggedToMarket));
 /// ```
 pub fn pegged_to_market(action: Action, quantity: f64, market_offset: f64) -> Order {
     Order {
         action,
-        order_type: "PEG MKT".to_owned(),
+        order_type: Some(OrderType::PeggedToMarket),
         total_quantity: quantity,
         aux_price: Some(market_offset),
         ..Order::default()
@@ -268,15 +272,15 @@ pub fn pegged_to_market(action: Action, quantity: f64, market_offset: f64) -> Or
 /// # Examples
 ///
 /// ```
-/// use ibapi::orders::{order_builder, Action};
+/// use ibapi::orders::{order_builder, Action, OrderType};
 ///
 /// let order = order_builder::sweep_to_fill(Action::Buy, 100.0, 50.0);
-/// assert_eq!(order.order_type, "LMT");
+/// assert_eq!(order.order_type, Some(OrderType::Limit));
 /// ```
 pub fn sweep_to_fill(action: Action, quantity: f64, price: f64) -> Order {
     Order {
         action,
-        order_type: "LMT".to_owned(),
+        order_type: Some(OrderType::Limit),
         total_quantity: quantity,
         limit_price: Some(price),
         sweep_to_fill: true,
@@ -300,15 +304,15 @@ pub fn sweep_to_fill(action: Action, quantity: f64, price: f64) -> Order {
 /// # Examples
 ///
 /// ```
-/// use ibapi::orders::{order_builder, Action};
+/// use ibapi::orders::{order_builder, Action, OrderType};
 ///
 /// let order = order_builder::auction_relative(Action::Buy, 100.0, 0.05);
-/// assert_eq!(order.order_type, "REL");
+/// assert_eq!(order.order_type, Some(OrderType::Relative));
 /// ```
 pub fn auction_relative(action: Action, quantity: f64, offset: f64) -> Order {
     Order {
         action,
-        order_type: "REL".to_owned(),
+        order_type: Some(OrderType::Relative),
         total_quantity: quantity,
         aux_price: Some(offset),
         ..Order::default()
@@ -322,15 +326,15 @@ pub fn auction_relative(action: Action, quantity: f64, offset: f64) -> Order {
 /// # Examples
 ///
 /// ```
-/// use ibapi::orders::{order_builder, Action};
+/// use ibapi::orders::{order_builder, Action, OrderType};
 ///
 /// let order = order_builder::block(Action::Buy, 100.0, 50.0);
-/// assert_eq!(order.order_type, "LMT");
+/// assert_eq!(order.order_type, Some(OrderType::Limit));
 /// ```
 pub fn block(action: Action, quantity: f64, price: f64) -> Order {
     Order {
         action,
-        order_type: "LMT".to_owned(),
+        order_type: Some(OrderType::Limit),
         total_quantity: quantity,
         limit_price: Some(price),
         block_order: true,
@@ -346,15 +350,15 @@ pub fn block(action: Action, quantity: f64, price: f64) -> Order {
 /// # Examples
 ///
 /// ```
-/// use ibapi::orders::{order_builder, Action};
+/// use ibapi::orders::{order_builder, Action, OrderType};
 ///
 /// let order = order_builder::box_top(Action::Buy, 100.0);
-/// assert_eq!(order.order_type, "BOX TOP");
+/// assert_eq!(order.order_type, Some(OrderType::BoxTop));
 /// ```
 pub fn box_top(action: Action, quantity: f64) -> Order {
     Order {
         action,
-        order_type: "BOX TOP".to_owned(),
+        order_type: Some(OrderType::BoxTop),
         total_quantity: quantity,
         ..Order::default()
     }
@@ -371,15 +375,15 @@ pub fn box_top(action: Action, quantity: f64) -> Order {
 /// # Examples
 ///
 /// ```
-/// use ibapi::orders::{order_builder, Action};
+/// use ibapi::orders::{order_builder, Action, OrderType};
 ///
 /// let order = order_builder::limit_order(Action::Buy, 100.0, 50.0);
-/// assert_eq!(order.order_type, "LMT");
+/// assert_eq!(order.order_type, Some(OrderType::Limit));
 /// ```
 pub fn limit_order(action: Action, quantity: f64, limit_price: f64) -> Order {
     Order {
         action,
-        order_type: "LMT".to_owned(),
+        order_type: Some(OrderType::Limit),
         total_quantity: quantity,
         limit_price: Some(limit_price),
         ..Order::default()
@@ -393,15 +397,15 @@ pub fn limit_order(action: Action, quantity: f64, limit_price: f64) -> Order {
 /// # Examples
 ///
 /// ```
-/// use ibapi::orders::{order_builder, Action};
+/// use ibapi::orders::{order_builder, Action, OrderType};
 ///
 /// let order = order_builder::limit_order_with_cash_qty(Action::Buy, 50.0, 5000.0);
-/// assert_eq!(order.order_type, "LMT");
+/// assert_eq!(order.order_type, Some(OrderType::Limit));
 /// ```
 pub fn limit_order_with_cash_qty(action: Action, limit_price: f64, cash_qty: f64) -> Order {
     Order {
         action,
-        order_type: "LMT".to_owned(),
+        order_type: Some(OrderType::Limit),
         limit_price: Some(limit_price),
         cash_qty: Some(cash_qty),
         ..Order::default()
@@ -415,15 +419,15 @@ pub fn limit_order_with_cash_qty(action: Action, limit_price: f64, cash_qty: f64
 /// # Examples
 ///
 /// ```
-/// use ibapi::orders::{order_builder, Action};
+/// use ibapi::orders::{order_builder, Action, OrderType};
 ///
 /// let order = order_builder::limit_on_close(Action::Buy, 100.0, 50.0);
-/// assert_eq!(order.order_type, "LOC");
+/// assert_eq!(order.order_type, Some(OrderType::LimitOnClose));
 /// ```
 pub fn limit_on_close(action: Action, quantity: f64, limit_price: f64) -> Order {
     Order {
         action,
-        order_type: "LOC".to_owned(),
+        order_type: Some(OrderType::LimitOnClose),
         total_quantity: quantity,
         limit_price: Some(limit_price),
         ..Order::default()
@@ -437,15 +441,15 @@ pub fn limit_on_close(action: Action, quantity: f64, limit_price: f64) -> Order 
 /// # Examples
 ///
 /// ```
-/// use ibapi::orders::{order_builder, Action};
+/// use ibapi::orders::{order_builder, Action, OrderType};
 ///
 /// let order = order_builder::limit_on_open(Action::Buy, 100.0, 50.0);
-/// assert_eq!(order.order_type, "LMT");
+/// assert_eq!(order.order_type, Some(OrderType::Limit));
 /// ```
 pub fn limit_on_open(action: Action, quantity: f64, limit_price: f64) -> Order {
     Order {
         action,
-        order_type: "LMT".to_owned(),
+        order_type: Some(OrderType::Limit),
         total_quantity: quantity,
         limit_price: Some(limit_price),
         tif: TimeInForce::OnOpen,
@@ -467,15 +471,15 @@ pub fn limit_on_open(action: Action, quantity: f64, limit_price: f64) -> Order {
 /// # Examples
 ///
 /// ```
-/// use ibapi::orders::{order_builder, Action};
+/// use ibapi::orders::{order_builder, Action, OrderType};
 ///
 /// let order = order_builder::passive_relative(Action::Buy, 100.0, 0.05);
-/// assert_eq!(order.order_type, "PASSV REL");
+/// assert_eq!(order.order_type, Some(OrderType::PassiveRelative));
 /// ```
 pub fn passive_relative(action: Action, quantity: f64, offset: f64) -> Order {
     Order {
         action,
-        order_type: "PASSV REL".to_owned(),
+        order_type: Some(OrderType::PassiveRelative),
         total_quantity: quantity,
         aux_price: Some(offset),
         ..Order::default()
@@ -491,15 +495,15 @@ pub fn passive_relative(action: Action, quantity: f64, offset: f64) -> Order {
 /// # Examples
 ///
 /// ```
-/// use ibapi::orders::{order_builder, Action};
+/// use ibapi::orders::{order_builder, Action, OrderType};
 ///
 /// let order = order_builder::pegged_to_midpoint(Action::Buy, 100.0, 0.05, 50.0);
-/// assert_eq!(order.order_type, "PEG MID");
+/// assert_eq!(order.order_type, Some(OrderType::PeggedToMidpoint));
 /// ```
 pub fn pegged_to_midpoint(action: Action, quantity: f64, offset: f64, limit_price: f64) -> Order {
     Order {
         action,
-        order_type: "PEG MID".to_owned(),
+        order_type: Some(OrderType::PeggedToMidpoint),
         total_quantity: quantity,
         aux_price: Some(offset),
         limit_price: Some(limit_price),
@@ -513,7 +517,12 @@ pub fn pegged_to_midpoint(action: Action, quantity: f64, offset: f64, limit_pric
 /// Products: CFD, BAG, FOP, CASH, FUT, OPT, STK, WAR
 ///
 /// Returns the parent (LMT at `prices.entry`), take-profit (LMT) and stop-loss (STP) orders, with
-/// ids `parent_order_id`, `+1` and `+2`. Fails with [`ValidationError::InvalidPrice`] for a
+/// [`Order::order_id`] `parent_order_id`, `+1` and `+2`, and the children's `parent_id`
+/// `parent_order_id`. `place_order` sends the id it is passed, not `Order::order_id`. Place each
+/// order under its own `order_id`, as in the example; under any other id, the children's
+/// `parent_id` names a different order. The client's bracket builder,
+/// [`BracketOrderBuilder`](crate::orders::BracketOrderBuilder), takes the ids from the client
+/// in `submit_all` and numbers the orders itself. Fails with [`ValidationError::InvalidPrice`] for a
 /// non-finite price, and [`ValidationError::InvalidBracketOrder`] when the take profit and stop
 /// loss are on the wrong side of the entry.
 ///
@@ -528,7 +537,10 @@ pub fn pegged_to_midpoint(action: Action, quantity: f64, offset: f64, limit_pric
 /// let orders = bracket_order(100, Action::Buy, 10.0, prices)?;
 /// assert_eq!(orders.len(), 3);
 /// assert_eq!(orders[2].aux_price, Some(45.0));
-/// # Ok::<(), ibapi::orders::builder::ValidationError>(())
+///
+/// // Place each under its own id:
+/// // client.submit_orders(orders.iter().map(|order| (order.order_id, &contract, order))) // .await on async
+/// # Ok::<(), ibapi::builder::ValidationError>(())
 /// ```
 pub fn bracket_order(
     parent_order_id: impl Into<OrderId>,
@@ -539,14 +551,14 @@ pub fn bracket_order(
     for price in [prices.entry, prices.take_profit, prices.stop_loss] {
         Price::new(price)?;
     }
-    validate_bracket_prices(Some(&action), &prices)?;
+    validate_bracket_prices(&action, &prices)?;
     let parent_order_id = parent_order_id.into().value();
 
     //This will be our main or "parent" order
     let parent = Order {
         order_id: parent_order_id,
         action,
-        order_type: "LMT".to_owned(),
+        order_type: Some(OrderType::Limit),
         total_quantity: quantity,
         limit_price: Some(prices.entry),
         transmit: false,
@@ -555,8 +567,8 @@ pub fn bracket_order(
 
     let take_profit = Order {
         order_id: parent.order_id + 1,
-        action: action.reverse(),
-        order_type: "LMT".to_owned(),
+        action: action.closing_action(),
+        order_type: Some(OrderType::Limit),
         total_quantity: quantity,
         limit_price: Some(prices.take_profit),
         parent_id: parent_order_id,
@@ -566,8 +578,8 @@ pub fn bracket_order(
 
     let stop_loss = Order {
         order_id: parent.order_id + 2,
-        action: action.reverse(),
-        order_type: "STP".to_owned(),
+        action: action.closing_action(),
+        order_type: Some(OrderType::Stop),
         //Stop trigger price
         aux_price: Some(prices.stop_loss),
         total_quantity: quantity,
@@ -588,15 +600,15 @@ pub fn bracket_order(
 /// # Examples
 ///
 /// ```
-/// use ibapi::orders::{order_builder, Action};
+/// use ibapi::orders::{order_builder, Action, OrderType};
 ///
 /// let order = order_builder::market_to_limit(Action::Buy, 100.0);
-/// assert_eq!(order.order_type, "MTL");
+/// assert_eq!(order.order_type, Some(OrderType::MarketToLimit));
 /// ```
 pub fn market_to_limit(action: Action, quantity: f64) -> Order {
     Order {
         action,
-        order_type: "MTL".to_owned(),
+        order_type: Some(OrderType::MarketToLimit),
         total_quantity: quantity,
         ..Order::default()
     }
@@ -610,15 +622,15 @@ pub fn market_to_limit(action: Action, quantity: f64) -> Order {
 /// # Examples
 ///
 /// ```
-/// use ibapi::orders::{order_builder, Action};
+/// use ibapi::orders::{order_builder, Action, OrderType};
 ///
 /// let order = order_builder::market_with_protection(Action::Buy, 100.0);
-/// assert_eq!(order.order_type, "MKT PRT");
+/// assert_eq!(order.order_type, Some(OrderType::MarketWithProtection));
 /// ```
 pub fn market_with_protection(action: Action, quantity: f64) -> Order {
     Order {
         action,
-        order_type: "MKT PRT".to_owned(),
+        order_type: Some(OrderType::MarketWithProtection),
         total_quantity: quantity,
         ..Order::default()
     }
@@ -634,15 +646,15 @@ pub fn market_with_protection(action: Action, quantity: f64) -> Order {
 /// # Examples
 ///
 /// ```
-/// use ibapi::orders::{order_builder, Action};
+/// use ibapi::orders::{order_builder, Action, OrderType};
 ///
 /// let order = order_builder::stop(Action::Buy, 100.0, 45.0);
-/// assert_eq!(order.order_type, "STP");
+/// assert_eq!(order.order_type, Some(OrderType::Stop));
 /// ```
 pub fn stop(action: Action, quantity: f64, stop_price: f64) -> Order {
     Order {
         action,
-        order_type: "STP".to_owned(),
+        order_type: Some(OrderType::Stop),
         total_quantity: quantity,
         aux_price: Some(stop_price),
         ..Order::default()
@@ -659,15 +671,15 @@ pub fn stop(action: Action, quantity: f64, stop_price: f64) -> Order {
 /// # Examples
 ///
 /// ```
-/// use ibapi::orders::{order_builder, Action};
+/// use ibapi::orders::{order_builder, Action, OrderType};
 ///
 /// let order = order_builder::stop_with_protection(Action::Buy, 100.0, 45.0);
-/// assert_eq!(order.order_type, "STP PRT");
+/// assert_eq!(order.order_type, Some(OrderType::StopWithProtection));
 /// ```
 pub fn stop_with_protection(action: Action, quantity: f64, stop_price: f64) -> Order {
     Order {
         action,
-        order_type: "STP PRT".to_owned(),
+        order_type: Some(OrderType::StopWithProtection),
         total_quantity: quantity,
         aux_price: Some(stop_price),
         ..Order::default()
@@ -684,15 +696,15 @@ pub fn stop_with_protection(action: Action, quantity: f64, stop_price: f64) -> O
 /// # Examples
 ///
 /// ```
-/// use ibapi::orders::{order_builder, Action};
+/// use ibapi::orders::{order_builder, Action, OrderType};
 ///
 /// let order = order_builder::trailing_stop(Action::Buy, 100.0, 2.0, 45.0);
-/// assert_eq!(order.order_type, "TRAIL");
+/// assert_eq!(order.order_type, Some(OrderType::TrailingStop));
 /// ```
 pub fn trailing_stop(action: Action, quantity: f64, trailing_percent: f64, trail_stop_price: f64) -> Order {
     Order {
         action,
-        order_type: "TRAIL".to_owned(),
+        order_type: Some(OrderType::TrailingStop),
         total_quantity: quantity,
         trailing_percent: Some(trailing_percent),
         trail_stop_price: Some(trail_stop_price),
@@ -709,15 +721,15 @@ pub fn trailing_stop(action: Action, quantity: f64, trailing_percent: f64, trail
 /// # Examples
 ///
 /// ```
-/// use ibapi::orders::{order_builder, Action};
+/// use ibapi::orders::{order_builder, Action, OrderType};
 ///
 /// let order = order_builder::combo_limit_order(Action::Buy, 100.0, 50.0);
-/// assert_eq!(order.order_type, "LMT");
+/// assert_eq!(order.order_type, Some(OrderType::Limit));
 /// ```
 pub fn combo_limit_order(action: Action, quantity: f64, limit_price: f64) -> Order {
     Order {
         action,
-        order_type: "LMT".to_owned(),
+        order_type: Some(OrderType::Limit),
         total_quantity: quantity,
         limit_price: Some(limit_price),
         ..Order::default()
@@ -758,15 +770,15 @@ pub(crate) fn non_guaranteed_params() -> Vec<TagValue> {
 /// # Examples
 ///
 /// ```
-/// use ibapi::orders::{order_builder, Action};
+/// use ibapi::orders::{order_builder, Action, OrderType};
 ///
 /// let order = order_builder::combo_market_order(Action::Buy, 100.0);
-/// assert_eq!(order.order_type, "MKT");
+/// assert_eq!(order.order_type, Some(OrderType::Market));
 /// ```
 pub fn combo_market_order(action: Action, quantity: f64) -> Order {
     Order {
         action,
-        order_type: "MKT".to_owned(),
+        order_type: Some(OrderType::Market),
         total_quantity: quantity,
         ..Order::default()
     }
@@ -781,15 +793,15 @@ pub fn combo_market_order(action: Action, quantity: f64) -> Order {
 /// # Examples
 ///
 /// ```
-/// use ibapi::orders::{order_builder, Action};
+/// use ibapi::orders::{order_builder, Action, OrderType};
 ///
 /// let order = order_builder::limit_order_for_combo_with_leg_prices(Action::Buy, 100.0, vec![10.0, 11.0]);
-/// assert_eq!(order.order_type, "LMT");
+/// assert_eq!(order.order_type, Some(OrderType::Limit));
 /// ```
 pub fn limit_order_for_combo_with_leg_prices(action: Action, quantity: f64, leg_prices: Vec<f64>) -> Order {
     let mut order = Order {
         action,
-        order_type: "LMT".to_owned(),
+        order_type: Some(OrderType::Limit),
         total_quantity: quantity,
         order_combo_legs: vec![],
         ..Order::default()
@@ -811,15 +823,15 @@ pub fn limit_order_for_combo_with_leg_prices(action: Action, quantity: f64, leg_
 /// # Examples
 ///
 /// ```
-/// use ibapi::orders::{order_builder, Action};
+/// use ibapi::orders::{order_builder, Action, OrderType};
 ///
 /// let order = order_builder::relative_limit_combo(Action::Buy, 100.0, 50.0);
-/// assert_eq!(order.order_type, "REL + LMT");
+/// assert_eq!(order.order_type, Some(OrderType::RelativeLimitCombo));
 /// ```
 pub fn relative_limit_combo(action: Action, quantity: f64, limit_price: f64) -> Order {
     Order {
         action,
-        order_type: "REL + LMT".to_owned(),
+        order_type: Some(OrderType::RelativeLimitCombo),
         total_quantity: quantity,
         limit_price: Some(limit_price),
         ..Order::default()
@@ -835,15 +847,15 @@ pub fn relative_limit_combo(action: Action, quantity: f64, limit_price: f64) -> 
 /// # Examples
 ///
 /// ```
-/// use ibapi::orders::{order_builder, Action};
+/// use ibapi::orders::{order_builder, Action, OrderType};
 ///
 /// let order = order_builder::relative_market_combo(Action::Buy, 100.0);
-/// assert_eq!(order.order_type, "REL + MKT");
+/// assert_eq!(order.order_type, Some(OrderType::RelativeMarketCombo));
 /// ```
 pub fn relative_market_combo(action: Action, quantity: f64) -> Order {
     Order {
         action,
-        order_type: "REL + MKT".to_owned(),
+        order_type: Some(OrderType::RelativeMarketCombo),
         total_quantity: quantity,
         ..Order::default()
     }
@@ -860,6 +872,11 @@ pub fn relative_market_combo(action: Action, quantity: f64) -> Order {
 /// of taking on a single position.
 /// Products: BOND, CASH, FUT, FOP, STK, OPT, WAR
 ///
+/// Pass an explicit `oca_type`. This function does not check it: with [`OcaType::None`] it
+/// returns orders that `place_order`, `submit_order` and `submit_orders` refuse with
+/// [`Error::Validation`](crate::Error::Validation), sending nothing, because the type is left
+/// off the wire and TWS echoes such a group as `ReduceWithoutBlock`.
+///
 /// # Examples
 ///
 /// ```
@@ -867,15 +884,15 @@ pub fn relative_market_combo(action: Action, quantity: f64) -> Order {
 ///
 /// let orders = order_builder::one_cancels_all(
 ///     "MyOCA",
+///     OcaType::CancelWithBlock,
 ///     vec![
 ///         order_builder::limit_order(Action::Buy, 100.0, 50.0),
 ///         order_builder::limit_order(Action::Buy, 100.0, 49.0),
 ///     ],
-///     OcaType::CancelWithBlock,
 /// );
 /// assert!(orders.iter().all(|order| order.oca_group == "MyOCA"));
 /// ```
-pub fn one_cancels_all(oca_group: &str, mut oca_orders: Vec<Order>, oca_type: OcaType) -> Vec<Order> {
+pub fn one_cancels_all(oca_group: &str, oca_type: OcaType, mut oca_orders: Vec<Order>) -> Vec<Order> {
     for order in &mut oca_orders {
         order.oca_group = oca_group.to_owned();
         order.oca_type = oca_type;
@@ -897,15 +914,15 @@ pub fn one_cancels_all(oca_group: &str, mut oca_orders: Vec<Order>, oca_type: Oc
 /// # Examples
 ///
 /// ```
-/// use ibapi::orders::{order_builder, Action, VolatilityType};
+/// use ibapi::orders::{order_builder, Action, OrderType, VolatilityType};
 ///
 /// let order = order_builder::volatility(Action::Buy, 100.0, 0.2, VolatilityType::Daily);
-/// assert_eq!(order.order_type, "VOL");
+/// assert_eq!(order.order_type, Some(OrderType::Volatility));
 /// ```
 pub fn volatility(action: Action, quantity: f64, volatility_percent: f64, volatility_type: VolatilityType) -> Order {
     Order {
         action,
-        order_type: "VOL".to_owned(),
+        order_type: Some(OrderType::Volatility),
         total_quantity: quantity,
         volatility: Some(volatility_percent), //Expressed in percentage (40%)
         volatility_type: Some(volatility_type),
@@ -969,16 +986,20 @@ pub struct Adjustment {
 /// A STP order attached to `parent`, on the opposite side, that becomes another STP, a STP LMT
 /// or a TRAIL order once the market reaches the adjustment's trigger price.
 ///
+/// `parent_order_id` is the id `parent` is placed under, and becomes the stop's `parent_id`.
+/// `parent.order_id` is not read: `place_order` doesn't send it, and an order from the fluent
+/// builder leaves it `0`, the unset `parent_id`.
+///
 /// # Examples
 ///
 /// ```
 /// use ibapi::orders::builder::TrailBy;
 /// use ibapi::orders::order_builder::{attach_adjustable_stop, limit_order, AdjustTo, Adjustment};
-/// use ibapi::orders::Action;
+/// use ibapi::orders::{Action, OrderType, AdjustableTrailingUnit};
 ///
-/// let mut parent = limit_order(Action::Buy, 100.0, 30.0);
-/// parent.order_id = 1;
+/// let parent = limit_order(Action::Buy, 100.0, 30.0);
 /// let stop = attach_adjustable_stop(
+///     1,
 ///     &parent,
 ///     29.0,
 ///     Adjustment {
@@ -987,31 +1008,30 @@ pub struct Adjustment {
 ///     },
 /// );
 /// assert_eq!(stop.parent_id, 1);
-/// assert_eq!(stop.adjusted_order_type, "TRAIL");
-/// assert_eq!(stop.adjustable_trailing_unit, 100);
+/// assert_eq!(stop.adjusted_order_type, Some(OrderType::TrailingStop));
+/// assert_eq!(stop.adjustable_trailing_unit, AdjustableTrailingUnit::Percent);
 /// ```
-pub fn attach_adjustable_stop(parent: &Order, stop_price: f64, adjustment: Adjustment) -> Order {
-    let mut order = stop(parent.action.reverse(), parent.total_quantity, stop_price);
-    order.parent_id = parent.order_id;
+pub fn attach_adjustable_stop(parent_order_id: impl Into<OrderId>, parent: &Order, stop_price: f64, adjustment: Adjustment) -> Order {
+    let mut order = stop(parent.action.closing_action(), parent.total_quantity, stop_price);
+    order.parent_id = parent_order_id.into().value();
     order.trigger_price = Some(adjustment.trigger_price);
 
     match adjustment.to {
         AdjustTo::Stop { stop_price } => {
-            order.adjusted_order_type = "STP".to_owned();
+            order.adjusted_order_type = Some(OrderType::Stop);
             order.adjusted_stop_price = Some(stop_price);
         }
         AdjustTo::StopLimit { stop_price, limit_price } => {
-            order.adjusted_order_type = "STP LMT".to_owned();
+            order.adjusted_order_type = Some(OrderType::StopLimit);
             order.adjusted_stop_price = Some(stop_price);
             order.adjusted_stop_limit_price = Some(limit_price);
         }
         AdjustTo::Trail { stop_price, trail } => {
-            order.adjusted_order_type = "TRAIL".to_owned();
+            order.adjusted_order_type = Some(OrderType::TrailingStop);
             order.adjusted_stop_price = Some(stop_price);
-            // Live-verified: TWS takes 0 (amount) and 100 (percent), and rejects 1 (code 201).
             let (unit, amount) = match trail {
-                TrailBy::Amount(amount) => (0, amount),
-                TrailBy::Percent(percent) => (100, percent),
+                TrailBy::Amount(amount) => (AdjustableTrailingUnit::Amount, amount),
+                TrailBy::Percent(percent) => (AdjustableTrailingUnit::Percent, percent),
             };
             order.adjustable_trailing_unit = unit;
             order.adjusted_trailing_amount = Some(amount);
@@ -1143,15 +1163,15 @@ pub fn what_if_limit_order(action: Action, quantity: f64, limit_price: f64) -> O
 /// # Examples
 ///
 /// ```
-/// use ibapi::orders::{order_builder, Action};
+/// use ibapi::orders::{order_builder, Action, OrderType};
 ///
 /// let order = order_builder::limit_ibkrats(Action::Buy, 100.0, 50.0);
-/// assert_eq!(order.order_type, "LMT");
+/// assert_eq!(order.order_type, Some(OrderType::Limit));
 /// ```
 pub fn limit_ibkrats(action: Action, quantity: f64, limit_price: f64) -> Order {
     Order {
         action,
-        order_type: "LMT".to_owned(),
+        order_type: Some(OrderType::Limit),
         total_quantity: quantity,
         limit_price: Some(limit_price),
         not_held: true,
@@ -1159,19 +1179,20 @@ pub fn limit_ibkrats(action: Action, quantity: f64, limit_price: f64) -> Order {
     }
 }
 
-/// Build a limit order while overriding the manual order time field.
+/// Build a limit order with a manual order time, sent in UTC as `yyyymmdd hh:mm:ss UTC`.
 ///
 /// # Examples
 ///
 /// ```
 /// use ibapi::orders::{order_builder, Action};
+/// use time::macros::datetime;
 ///
-/// let order = order_builder::limit_order_with_manual_order_time(Action::Buy, 100.0, 50.0, "20240102 09:30:00 US/Eastern");
-/// assert_eq!(order.manual_order_time, "20240102 09:30:00 US/Eastern");
+/// let order = order_builder::limit_order_with_manual_order_time(Action::Buy, 100.0, 50.0, datetime!(2024-01-02 09:30 -5));
+/// assert_eq!(order.manual_order_time, "20240102 14:30:00 UTC");
 /// ```
-pub fn limit_order_with_manual_order_time(action: Action, quantity: f64, limit_price: f64, manual_order_time: &str) -> Order {
+pub fn limit_order_with_manual_order_time(action: Action, quantity: f64, limit_price: f64, manual_order_time: OffsetDateTime) -> Order {
     let mut order = limit_order(action, quantity, limit_price);
-    manual_order_time.clone_into(&mut order.manual_order_time);
+    order.manual_order_time = manual_order_time.to_field();
 
     order
 }

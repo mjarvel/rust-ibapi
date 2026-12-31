@@ -9,7 +9,8 @@ use super::*;
 use crate::client::ids::RequestId;
 use crate::client::sync::Client;
 use crate::common::test_utils::helpers::{
-    binary_text, error_frame, handshake_frames, handshake_response_frame, managed_accounts_frame, next_valid_id_frame, wait_for, TEST_ACCOUNT,
+    assert_startup_stall, binary_text, error_frame, handshake_frames, handshake_response_frame, managed_accounts_frame, next_valid_id_frame,
+    wait_for, TEST_ACCOUNT,
 };
 use crate::market_data::realtime::common::encode_request_market_data_type;
 use crate::market_data::MarketDataType;
@@ -48,7 +49,11 @@ fn establish_connection_rejects_pre_protobuf_server() {
 
     let err = connection.establish_connection().expect_err("must reject old server");
     match err {
-        crate::errors::Error::ServerVersion(required, got, ref msg) => {
+        crate::errors::Error::ServerVersion {
+            required,
+            actual: got,
+            feature: ref msg,
+        } => {
             assert_eq!(required, server_versions::PROTOBUF_REST_MESSAGES_3);
             assert_eq!(got, too_old);
             assert!(msg.contains("protobuf"), "message should mention protobuf: {msg}");
@@ -218,7 +223,10 @@ fn handshake_callbacks_and_notice_stream_survive_reconnect() {
 
     connection.establish_connection().expect("first establish_connection failed");
     assert_eq!(*startup_count.lock().unwrap(), 1, "startup callback should fire on first handshake");
-    let n1 = notice_rx.try_recv().expect("first farm-status notice should be on the stream");
+    let n1 = notice_rx
+        .try_recv()
+        .expect("first farm-status notice should be on the stream")
+        .expect_notice();
     assert_eq!(n1.code, 2104);
 
     // Second handshake (simulating post-reconnect): same shape.
@@ -230,7 +238,10 @@ fn handshake_callbacks_and_notice_stream_survive_reconnect() {
 
     connection.establish_connection().expect("second establish_connection failed");
     assert_eq!(*startup_count.lock().unwrap(), 2, "startup callback should fire on reconnect handshake");
-    let n2 = notice_rx.try_recv().expect("second farm-status notice should be on the same stream");
+    let n2 = notice_rx
+        .try_recv()
+        .expect("second farm-status notice should be on the same stream")
+        .expect_notice();
     assert_eq!(n2.code, 2106);
 }
 
@@ -304,7 +315,7 @@ fn handshake_unexpected_eof_returns_connection_rejected() {
 }
 
 /// Socket whose reads time out `timeouts_per_frame` times before each frame,
-/// like a `TcpSocket` whose 1s read timeout fires while a loaded gateway is
+/// like a `Socket` whose 1s read timeout fires while a loaded gateway is
 /// slow to answer. Delegates to a `MemoryStream` once the timeouts are spent.
 #[derive(Debug)]
 struct SlowSocket {
@@ -379,10 +390,7 @@ fn establish_connection_times_out_when_gateway_silent() {
     let connection = Connection::stubbed(SlowSocket::new(stream, u32::MAX), CLIENT_ID);
 
     let err = connection.establish_connection().expect_err("silent gateway must fail connect");
-    match err {
-        Error::Io(ref io_err) => assert_eq!(io_err.kind(), std::io::ErrorKind::TimedOut, "unexpected error: {err:?}"),
-        other => panic!("expected Error::Io(TimedOut), got {other:?}"),
-    }
+    assert_startup_stall(&err);
     assert_eq!(connection.socket.reads.load(Ordering::SeqCst), STARTUP_TIMEOUT_LIMIT);
 }
 
@@ -463,7 +471,10 @@ impl Reconnect for TestSocket {
     fn reconnect(&self) -> Result<(), Error> {
         self.state.reconnect_started.store(true, Ordering::SeqCst);
         let Some((open, opened)) = self.state.gate.as_ref() else {
-            return Err(Error::Simple("simulated connect failure".into()));
+            return Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::ConnectionRefused,
+                "simulated connect failure",
+            )));
         };
         let mut open = open.lock().unwrap();
         while !*open {
@@ -755,4 +766,83 @@ fn reconnect_gives_up_with_client_id_in_use() {
 
     let err = connection.reconnect().expect_err("every attempt met a held id");
     assert!(matches!(err, Error::ClientIdInUse { client_id: CLIENT_ID }), "got {err:?}");
+}
+
+/// The retry loop on a fake clock: each attempt's outcome, the budget, then
+/// the result and the sleeps taken.
+#[test]
+fn retry_connect_paces_startup_refusals_within_the_budget() {
+    use std::cell::{Cell, RefCell};
+    use std::io::ErrorKind;
+
+    let secs = Duration::from_secs_f64;
+    type Outcome = fn() -> Result<u8, Error>;
+    type Case = (&'static str, Vec<Outcome>, Duration, &'static str, Vec<Duration>);
+    let refused: Outcome = || Err(Error::Io(std::io::Error::from(ErrorKind::ConnectionRefused)));
+    let disclaimer: Outcome = || Err(Error::PaperDisclaimerNotAccepted);
+    let cases: [Case; 6] = [
+        (
+            "refused, reset, then connected",
+            vec![refused, || Err(Error::Io(std::io::Error::from(ErrorKind::ConnectionReset))), || Ok(1)],
+            secs(60.0),
+            "Ok(1)",
+            vec![secs(1.0), secs(2.0)],
+        ),
+        (
+            "refused until the budget ends: the last wait is cut, the last attempt still runs",
+            vec![refused; 4],
+            secs(2.5),
+            "connection refused",
+            vec![secs(1.0), secs(1.5)],
+        ),
+        (
+            "notice 10141, then connected",
+            vec![disclaimer, || Ok(2)],
+            secs(60.0),
+            "Ok(2)",
+            vec![secs(1.0)],
+        ),
+        (
+            "notice 10141 on every attempt until the budget ends: the error is the disclaimer",
+            vec![disclaimer; 4],
+            secs(2.5),
+            "paper trading disclaimer",
+            vec![secs(1.0), secs(1.5)],
+        ),
+        (
+            "client id in use",
+            vec![|| Err(Error::ClientIdInUse { client_id: 100 })],
+            secs(60.0),
+            "client id 100",
+            vec![],
+        ),
+        (
+            "closed handshake",
+            vec![|| Err(Error::ConnectionRejected("eof".into()))],
+            secs(60.0),
+            "connection rejected",
+            vec![],
+        ),
+    ];
+    for (name, outcomes, budget, expected, expected_sleeps) in cases {
+        let attempt = Cell::new(0);
+        let slept = RefCell::new(Vec::new());
+        let result = retry_connect(
+            budget,
+            || {
+                let outcome = outcomes[attempt.get()];
+                attempt.set(attempt.get() + 1);
+                outcome()
+            },
+            |delay| slept.borrow_mut().push(delay),
+            || slept.borrow().iter().sum(),
+        );
+        let shown = match result {
+            Ok(value) => format!("Ok({value})"),
+            Err(e) => e.to_string(),
+        };
+        assert!(shown.to_lowercase().contains(&expected.to_lowercase()), "{name}: {shown}");
+        assert_eq!(*slept.borrow(), expected_sleeps, "{name}: sleeps");
+        assert_eq!(attempt.get(), expected_sleeps.len() + 1, "{name}: attempts");
+    }
 }

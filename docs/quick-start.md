@@ -42,13 +42,13 @@ Add to your `Cargo.toml`:
 ```toml
 [dependencies]
 # Default async client
-ibapi = "5.7"
+ibapi = "6.3"
 
 # Sync-only (disable defaults)
-ibapi = { version = "5.7", default-features = false, features = ["sync"] }
+ibapi = { version = "6.3", default-features = false, features = ["sync"] }
 
 # Async + blocking together
-ibapi = { version = "5.7", default-features = false, features = ["sync", "async"] }
+ibapi = { version = "6.3", default-features = false, features = ["sync", "async"] }
 ```
 
 ### For Development
@@ -94,9 +94,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("Server time: {server_time}");
 
     // Request the account summary for every linked account. `AccountSummaryTags::ALL`
-    // is a slice of every supported tag. The subscription terminates after IBKR
-    // sends `AccountSummaryResult::End`.
-    let summary = client.account_summary(&AccountGroup::from("All"), AccountSummaryTags::ALL)?;
+    // is a slice of every supported tag. `AccountSummaryResult::End` marks the end of
+    // the first snapshot; the subscription stays open and TWS keeps sending updated
+    // rows after it, so break there to stop.
+    let summary = client.account_summary("All", AccountSummaryTags::ALL)?;
     for item in summary.iter_data() {
         match item? {
             AccountSummaryResult::Summary(row) => {
@@ -135,7 +136,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("Server time: {server_time}");
 
     // Request the account summary for every linked account.
-    let summary = client.account_summary(&AccountGroup::from("All"), AccountSummaryTags::ALL).await?;
+    let summary = client.account_summary("All", AccountSummaryTags::ALL).await?;
     let mut summary = summary.filter_data();
     while let Some(item) = summary.next().await {
         match item? {
@@ -185,7 +186,7 @@ let contract = Contract::stock("AAPL").build();
 let subscription = client.realtime_bars(&contract).subscribe()?;
 for bar in subscription.iter_data() {
     let bar = bar?;
-    println!("Price: {}, Volume: {}", bar.close, bar.volume);
+    println!("Price: {}, Volume: {:?}", bar.close, bar.volume); // None for non-TRADES bars
 }
 
 // Request real-time bars (async). `filter_data()` is the async equivalent.
@@ -193,7 +194,7 @@ let subscription = client.realtime_bars(&contract).subscribe().await?;
 let mut bars = subscription.filter_data();
 while let Some(bar) = bars.next().await {
     let bar = bar?;
-    println!("Price: {}, Volume: {}", bar.close, bar.volume);
+    println!("Price: {}, Volume: {:?}", bar.close, bar.volume); // None for non-TRADES bars
 }
 ```
 
@@ -214,14 +215,14 @@ let order_id = client.order(&contract)
 
 ```rust
 // Stream position updates. Each item is `PositionUpdate::Position(_)` until
-// IBKR sends `PositionUpdate::PositionEnd`. `iter_data()` strips notices.
+// IBKR sends `PositionUpdate::End`. `iter_data()` strips notices.
 let positions = client.positions()?;
 for update in positions.iter_data() {
     match update? {
         PositionUpdate::Position(p) => {
             println!("{}: {} shares", p.contract.symbol, p.position);
         }
-        PositionUpdate::PositionEnd => break,
+        PositionUpdate::End => break,
     }
 }
 

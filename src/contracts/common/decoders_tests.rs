@@ -1,8 +1,9 @@
 use super::*;
 
 use crate::common::test_utils::helpers::{assert_decimal_parse_error, assert_missing_field, assert_rejects_text_framing};
-use crate::contracts::{FundAssetType, FundDistributionPolicyIndicator};
+use crate::contracts::{ContractMonth, ExpirationDate, FundAssetType, FundDistributionPolicyIndicator, SecurityType};
 use crate::messages::IncomingMessages;
+use crate::WireTime;
 use prost::Message;
 
 #[test]
@@ -111,7 +112,7 @@ fn decode_symbol_samples_proto_works() {
     assert_eq!(result.len(), 2);
     assert_eq!(result[0].contract.contract_id, 265598);
     assert_eq!(result[0].contract.symbol.to_string(), "AAPL");
-    assert_eq!(result[0].derivative_security_types, vec!["OPT", "WAR"]);
+    assert_eq!(result[0].derivative_security_types, vec![SecurityType::Option, SecurityType::Warrant]);
     assert_eq!(result[1].contract.contract_id, 76792991);
     assert!(result[1].derivative_security_types.is_empty());
 }
@@ -148,7 +149,14 @@ fn decode_option_chain_proto_works() {
         underlying_con_id: Some(265598),
         trading_class: Some("AAPL".into()),
         multiplier: Some("100".into()),
-        expirations: vec!["20260619".into(), "20260918".into()],
+        expirations: vec![
+            "20260619".into(),
+            "20260918".into(),
+            "202612".into(),
+            "2026Q4".into(),
+            // Empty entries are dropped.
+            "".into(),
+        ],
         strikes: vec![150.0, 175.0, 200.0],
     };
 
@@ -157,7 +165,15 @@ fn decode_option_chain_proto_works() {
     assert_eq!(result.underlying_contract_id, 265598);
     assert_eq!(result.trading_class, "AAPL");
     assert_eq!(result.multiplier, "100");
-    assert_eq!(result.expirations, vec!["20260619", "20260918"]);
+    assert_eq!(
+        result.expirations,
+        vec![
+            Expiry::Date(ExpirationDate::new(2026, 6, 19).unwrap()),
+            Expiry::Date(ExpirationDate::new(2026, 9, 18).unwrap()),
+            Expiry::Month(ContractMonth::new(2026, 12).unwrap()),
+            Expiry::Unknown("2026Q4".into()),
+        ]
+    );
     assert_eq!(result.strikes, vec![150.0, 175.0, 200.0]);
 }
 
@@ -203,20 +219,30 @@ fn bond_frame(last_trade_date_or_contract_month: &str) -> ResponseMessage {
 
 #[test]
 fn decode_bond_contract_details_splits_last_trade_date() {
-    // Mirrors C# EDecoderUtils.SetLastTradeDate(.., isBond: true).
+    // Mirrors C# EDecoderUtils.SetLastTradeDate(.., isBond: true). A bond keeps the
+    // contract field as sent; only maturity, last_trade_time and the zone change.
+    // These forms come from C#; this paper account sends bonds with tag 4 empty
+    // (docs/wire-facts/contracts.md#bond-contract-details-on-a-paper-account). An `HH:MM` time
+    // is not a WireTime rendering, so `last_trade` is None for each.
     let cases = [
         ("20430504 16:00 Europe/London", "20430504", "16:00", "Europe/London"),
         ("20430504-16:00", "20430504", "16:00", "US/Eastern"),
+        ("20430504 16:00 GB-Eire", "20430504", "16:00", "GB-Eire"),
         ("20430504", "20430504", "", "US/Eastern"),
         ("", "", "", "US/Eastern"),
     ];
     for (raw, maturity, time, zone) in cases {
-        let details = decode_bond_contract_details(&bond_frame(raw)).expect("bond frame decodes");
+        let row = decode_bond_contract_details(&bond_frame(raw)).expect("bond frame decodes");
+        assert_eq!(row.last_trade, None, "last_trade for {raw:?}");
+        let details = row.details;
         assert_eq!(details.maturity, maturity, "maturity for {raw:?}");
         assert_eq!(details.last_trade_time, time, "time for {raw:?}");
         assert_eq!(details.time_zone_id, zone, "zone for {raw:?}");
-        // C# leaves the contract field as sent for bonds.
-        assert_eq!(details.contract.last_trade_date_or_contract_month, raw);
+        assert_eq!(
+            details.contract.last_trade_date_or_contract_month,
+            Expiry::from_wire(raw),
+            "field for {raw:?}"
+        );
     }
 }
 
@@ -235,27 +261,137 @@ fn decode_contract_details_reads_last_trade_date() {
             .last_trade_date("20261218")
             .encode_proto(),
     );
-    let details = decode_contract_details(&frame).unwrap();
+    let details = decode_contract_details(&frame).unwrap().details;
     assert_eq!(details.contract.last_trade_date, Some(time::macros::date!(2026 - 12 - 18)));
 }
 
 #[test]
-fn decode_contract_details_leaves_maturity_unset() {
-    // The split is bond-only: a ContractData frame keeps maturity empty.
+fn decode_contract_details_splits_last_trade_date() {
+    // Mirrors C# EDecoderUtils.SetLastTradeDate(.., isBond: false): the date stays
+    // in the contract, the time moves to last_trade_time, the zone is dropped, and
+    // maturity and time_zone_id are untouched. `last_trade` keeps the whole timestamp.
     use crate::common::test_utils::helpers::proto_response;
     use crate::testdata::builders::contracts::contract_data;
     use crate::testdata::builders::ResponseProtoEncoder;
+    use time::macros::datetime;
 
-    let frame = proto_response(
-        IncomingMessages::ContractData,
-        contract_data()
-            .request_id(9000)
-            .last_trade_date_or_contract_month("20430504")
-            .encode_proto(),
-    );
-    let details = decode_contract_details(&frame).unwrap();
-    assert_eq!(details.maturity, "");
-    assert_eq!(details.contract.last_trade_date_or_contract_month, "20430504");
+    let zoned = |local, zone: &str| {
+        Some(WireTime::Zoned {
+            local,
+            zone: zone.to_string(),
+        })
+    };
+    let cases = [
+        (
+            "20261218 08:30:00 US/Central",
+            "20261218",
+            "08:30:00",
+            zoned(datetime!(2026-12-18 08:30), "US/Central"),
+        ),
+        // Gateway "UTC format" (ESZ6, paper Gateway, server 226, 2026-12-09).
+        (
+            "20261218-14:30:00",
+            "20261218",
+            "14:30:00",
+            Some(WireTime::Utc(datetime!(2026-12-18 14:30 UTC))),
+        ),
+        // ICE Europe zone name holds a `-` (Z 202612, paper TWS, server 223, 2026-11-23).
+        (
+            "20261218 10:15:00 GB-Eire",
+            "20261218",
+            "10:15:00",
+            zoned(datetime!(2026-12-18 10:15), "GB-Eire"),
+        ),
+        // A Windows zone name keeps its spaces.
+        (
+            "20261218 10:15:00 Greenwich Mean Time",
+            "20261218",
+            "10:15:00",
+            zoned(datetime!(2026-12-18 10:15), "Greenwich Mean Time"),
+        ),
+        ("20261218 10:15:00", "20261218", "10:15:00", None),
+        ("20261218", "20261218", "", None),
+        ("202612", "202612", "", None),
+        ("", "", "", None),
+    ];
+    for (raw, date, time, last_trade) in cases {
+        let frame = proto_response(
+            IncomingMessages::ContractData,
+            contract_data()
+                .request_id(9000)
+                .security_type("FUT")
+                .last_trade_date_or_contract_month(raw)
+                .time_zone_id("US/Eastern")
+                .encode_proto(),
+        );
+        let row = decode_contract_details(&frame).unwrap();
+        assert_eq!(row.last_trade, last_trade, "last_trade for {raw:?}");
+        let details = row.details;
+        assert_eq!(
+            details.contract.last_trade_date_or_contract_month,
+            Expiry::from_wire(date),
+            "date for {raw:?}"
+        );
+        assert_eq!(details.last_trade_time, time, "time for {raw:?}");
+        assert_eq!(details.time_zone_id, "US/Eastern", "zone for {raw:?}");
+        assert_eq!(details.maturity, "", "maturity for {raw:?}");
+        let outbound = crate::proto::encoders::encode_contract(&details.contract);
+        assert_eq!(
+            outbound.last_trade_date_or_contract_month.as_deref(),
+            Some(date).filter(|date| !date.is_empty()),
+            "request expiry for {raw:?}"
+        );
+    }
+}
+
+/// The same expiry under each value of the gateway setting "Send instrument-specific attributes
+/// for dual-mode API client in" resolves to one instant, though `last_trade_time` and
+/// `time_zone_id` disagree for two of the three. Tag 4 as sent by paper Gateway, server 226,
+/// 2026-12-09 (docs/wire-facts/contracts.md#last-trade-time-and-the-gateway-date-setting).
+///
+/// The crate never resolves a zone; this test does, with `time_tz`, to check that the recorded
+/// probe values agree. A failure after a tz-database update is a test-data issue, not a decoder
+/// bug.
+#[test]
+fn last_trade_resolves_to_one_instant_under_every_gateway_setting() {
+    use crate::common::test_utils::helpers::proto_response;
+    use crate::testdata::builders::contracts::contract_data;
+    use crate::testdata::builders::ResponseProtoEncoder;
+    use time::macros::datetime;
+    use time_tz::{timezones, PrimitiveDateTimeExt};
+
+    // (local symbol, tag 4, time_zone_id, instant)
+    let cases = [
+        ("M6EZ6", "20261214 09:16:00 US/Central", "US/Central", datetime!(2026-12-14 15:16 UTC)),
+        ("M6EZ6", "20261214-15:16:00", "US/Central", datetime!(2026-12-14 15:16 UTC)),
+        (
+            "M6EZ6",
+            "20261214 10:16:00 America/New_York",
+            "US/Central",
+            datetime!(2026-12-14 15:16 UTC),
+        ),
+        ("ZZ6", "20261218 10:15:00 GB-Eire", "GB-Eire", datetime!(2026-12-18 10:15 UTC)),
+        ("ZZ6", "20261218-10:15:00", "GB-Eire", datetime!(2026-12-18 10:15 UTC)),
+        ("ZZ6", "20261218 05:15:00 America/New_York", "GB-Eire", datetime!(2026-12-18 10:15 UTC)),
+    ];
+    for (symbol, raw, time_zone_id, expected) in cases {
+        let frame = proto_response(
+            IncomingMessages::ContractData,
+            contract_data()
+                .request_id(9000)
+                .security_type("FUT")
+                .last_trade_date_or_contract_month(raw)
+                .time_zone_id(time_zone_id)
+                .encode_proto(),
+        );
+        let row = decode_contract_details(&frame).unwrap();
+        let instant = match row.last_trade {
+            Some(WireTime::Utc(instant)) => instant,
+            Some(WireTime::Zoned { local, zone }) => local.assume_timezone(timezones::get_by_name(&zone).unwrap()).unwrap(),
+            other => panic!("{symbol} {raw}: expected a timestamp, got {other:?}"),
+        };
+        assert_eq!(instant, expected, "{symbol} {raw}");
+    }
 }
 
 #[test]
@@ -289,22 +425,22 @@ fn decode_bond_contract_details_live_shape() {
     };
     let frame = ResponseMessage::from_protobuf(IncomingMessages::BondContractData as i32, proto_msg.encode_to_vec());
 
-    let details = decode_bond_contract_details(&frame).unwrap();
+    let details = decode_bond_contract_details(&frame).unwrap().details;
     assert_eq!(details.contract.contract_id, 15960430);
-    assert_eq!(details.contract.security_type, crate::contracts::SecurityType::Bond);
+    assert_eq!(details.contract.security_type, Some(crate::contracts::SecurityType::Bond));
     assert_eq!(details.contract.trading_class, "US-T");
     assert_eq!(details.contract.symbol, crate::contracts::Symbol::from(""));
     assert_eq!(details.cusip, "IBCID15960430");
     assert_eq!(details.desc_append, "T 6 1/2 11/15/26");
-    assert_eq!(details.contract_month, "202611");
+    assert_eq!(details.contract_month, Some(Expiry::Month(ContractMonth::new(2026, 11).unwrap())));
     assert_eq!(details.time_zone_id, "US/Eastern");
     assert_eq!(details.maturity, "", "no last trade date on the wire, so no maturity");
 }
 
 // === decode_contract_and_details ===
 
-/// A `proto::Contract` carrying a `sec_type`, for tests that are not about the
-/// `Other("")` fallback in `decode_contract`.
+/// A `proto::Contract` carrying a `sec_type`, for tests that are not about an
+/// absent `sec_type` in `decode_contract`.
 fn stk_contract() -> crate::proto::Contract {
     crate::proto::Contract {
         sec_type: Some("STK".into()),
@@ -328,6 +464,230 @@ fn decode_contract_details_rejects_malformed_min_tick() {
         ..Default::default()
     };
     assert_decimal_parse_error(decode_contract_and_details(&stk_contract(), &details), "abc");
+}
+
+// === parse_market_rule_ids ===
+
+/// Input, then the ids it decodes to or the token the error names.
+type MarketRuleIdsCase = (Option<&'static str>, Result<Vec<i32>, &'static str>);
+
+#[test]
+fn parse_market_rule_ids_table() {
+    // Ok rows decode; Err rows name the offending token.
+    let cases: [MarketRuleIdsCase; 9] = [
+        (None, Ok(vec![])),
+        (Some(""), Ok(vec![])),
+        (Some("26"), Ok(vec![26])),
+        (Some("26,26,239"), Ok(vec![26, 26, 239])),
+        (Some("26, 239"), Ok(vec![26, 239])),
+        (Some("abc"), Err("abc")),
+        (Some("26,,239"), Err("")),
+        (Some("26,2147483648"), Err("2147483648")),
+        (Some("26.0"), Err("26.0")),
+    ];
+    for (input, expected) in cases {
+        match (parse_market_rule_ids(input), expected) {
+            (Ok(ids), Ok(want)) => assert_eq!(ids, want, "input {input:?}"),
+            (Err(Error::Parse { value, reason: msg, .. }), Err(token)) => {
+                assert_eq!(value, token, "input {input:?}");
+                assert!(msg.contains("invalid market rule id"), "input {input:?}: {msg}");
+                assert!(msg.contains(&format!("{:?}", input.unwrap())), "reason names the list: {msg}");
+            }
+            (got, want) => panic!("input {input:?}: expected {want:?}, got {got:?}"),
+        }
+    }
+}
+
+#[test]
+fn decode_contract_details_types_underlying_security_type() {
+    let cases = [
+        (Some("STK"), Some(SecurityType::Stock)),
+        (Some("FUT"), Some(SecurityType::Future)),
+        (Some("IND"), Some(SecurityType::Index)),
+        (Some("NEWTYPE"), Some(SecurityType::Unknown("NEWTYPE".into()))),
+        (Some(""), None),
+        (None, None),
+    ];
+    for (input, expected) in cases {
+        let details = proto::ContractDetails {
+            under_sec_type: input.map(Into::into),
+            ..Default::default()
+        };
+        let decoded = decode_contract_and_details(&stk_contract(), &details).unwrap();
+
+        assert_eq!(decoded.underlying_security_type, expected, "input {input:?}");
+    }
+}
+
+/// Live shapes (docs/wire-facts/contracts.md): `YYYYMM` and `YYYYMMDD` on a derivative, empty on
+/// a stock. Other text is kept, not a decode error.
+#[test]
+fn decode_contract_details_types_contract_month_and_real_expiration_date() {
+    let month = |y, m| Some(Expiry::Month(ContractMonth::new(y, m).unwrap()));
+    let date = |y, m, d| Some(Expiry::Date(ExpirationDate::new(y, m, d).unwrap()));
+    let cases = [
+        // CL CLF7: contract month 202701, expiring 20261221.
+        (Some("202701"), Some("20261221"), month(2027, 1), date(2026, 12, 21)),
+        (Some(""), Some(""), None, None),
+        (None, None, None, None),
+        (
+            Some("2027-01"),
+            Some("bogus"),
+            Some(Expiry::Unknown("2027-01".into())),
+            Some(Expiry::Unknown("bogus".into())),
+        ),
+    ];
+    for (contract_month, real_expiration_date, expected_month, expected_date) in cases {
+        let details = proto::ContractDetails {
+            contract_month: contract_month.map(Into::into),
+            real_expiration_date: real_expiration_date.map(Into::into),
+            ..Default::default()
+        };
+        let decoded = decode_contract_and_details(&stk_contract(), &details).unwrap();
+
+        assert_eq!(decoded.contract_month, expected_month, "contract_month {contract_month:?}");
+        assert_eq!(
+            decoded.real_expiration_date, expected_date,
+            "real_expiration_date {real_expiration_date:?}"
+        );
+    }
+}
+
+/// Codes from a live `reqMatchingSymbols` sweep (server 226), plus one the crate doesn't model.
+#[test]
+fn decode_symbol_samples_types_derivative_security_types() {
+    let cases: [(&[&str], Vec<SecurityType>); 4] = [
+        (
+            &["CFD", "OPT", "WAR", "BAG", "FUT", "FOP"],
+            vec![
+                SecurityType::CFD,
+                SecurityType::Option,
+                SecurityType::Warrant,
+                SecurityType::Spread,
+                SecurityType::Future,
+                SecurityType::FuturesOption,
+            ],
+        ),
+        (
+            &["IOPT", "EC", "NEWTYPE"],
+            vec![
+                SecurityType::StructuredProduct,
+                SecurityType::EventContract,
+                SecurityType::Unknown("NEWTYPE".into()),
+            ],
+        ),
+        (&["OPT", ""], vec![SecurityType::Option]),
+        (&[], vec![]),
+    ];
+    for (input, expected) in cases {
+        let proto_msg = crate::proto::SymbolSamples {
+            contract_descriptions: vec![crate::proto::ContractDescription {
+                contract: None,
+                derivative_sec_types: input.iter().map(|s| s.to_string()).collect(),
+            }],
+            ..Default::default()
+        };
+        let result = decode_symbol_samples_proto(proto_msg).unwrap();
+
+        assert_eq!(result[0].derivative_security_types, expected, "input {input:?}");
+    }
+}
+
+#[test]
+fn decode_contract_details_parses_market_rule_ids() {
+    let details = proto::ContractDetails {
+        valid_exchanges: Some("SMART,NYSE".into()),
+        market_rule_ids: Some("26,239".into()),
+        ..Default::default()
+    };
+    let decoded = decode_contract_and_details(&stk_contract(), &details).unwrap();
+
+    assert_eq!(decoded.valid_exchanges, vec!["SMART", "NYSE"]);
+    assert_eq!(decoded.market_rule_ids, vec![26, 239]);
+}
+
+#[test]
+fn decode_contract_details_rejects_malformed_market_rule_id() {
+    let details = proto::ContractDetails {
+        market_rule_ids: Some("26,abc".into()),
+        ..Default::default()
+    };
+    assert!(matches!(
+        decode_contract_and_details(&stk_contract(), &details),
+        Err(Error::Parse { value, .. }) if value == "abc"
+    ));
+}
+
+/// Values from a live ForecastEx `FF` contract (server 226); other contracts omit all three.
+#[test]
+fn decode_contract_details_reads_event_contract_fields() {
+    let question = "Will the US Fed Funds Target Rate be set above 3.125% at the FOMC meeting ending January 27, 2027?";
+    let event = proto::ContractDetails {
+        event_contract1: Some("US Fed Funds Target Rate".into()),
+        event_contract_description1: Some("FF Jan28'27 3.125".into()),
+        event_contract_description2: Some(question.into()),
+        ..Default::default()
+    };
+    let cases = [
+        ("event contract", event, ["US Fed Funds Target Rate", "FF Jan28'27 3.125", question]),
+        ("stock", proto::ContractDetails::default(), ["", "", ""]),
+    ];
+    for (label, proto_details, [topic, description, question]) in cases {
+        // The decoder reads these fields regardless of security type.
+        let details = decode_contract_and_details(&stk_contract(), &proto_details).unwrap();
+        assert_eq!(details.event_contract_topic, topic, "{label}");
+        assert_eq!(details.event_contract_description, description, "{label}");
+        assert_eq!(details.event_contract_question, question, "{label}");
+    }
+}
+
+/// Rows modeled on the live capture in `docs/wire-facts/contracts.md` (server 226): AAPL sent all
+/// three, futures, forex and crypto rows only `min_algo_size`.
+#[test]
+fn decode_contract_details_reads_min_algo_size_and_precisions() {
+    let stock = proto::ContractDetails {
+        min_algo_size: Some("0".into()),
+        last_price_precision: Some("0.000001".into()),
+        last_size_precision: Some("0.000001".into()),
+        ..Default::default()
+    };
+    let future = proto::ContractDetails {
+        min_algo_size: Some("0".into()),
+        ..Default::default()
+    };
+    let cases = [
+        ("stock", stock, [Some(0.0), Some(0.000001), Some(0.000001)]),
+        ("future", future, [Some(0.0), None, None]),
+        ("absent", proto::ContractDetails::default(), [None, None, None]),
+    ];
+    for (label, proto_details, [min_algo_size, last_price_precision, last_size_precision]) in cases {
+        let details = decode_contract_and_details(&stk_contract(), &proto_details).unwrap();
+        assert_eq!(details.min_algo_size, min_algo_size, "{label}");
+        assert_eq!(details.last_price_precision, last_price_precision, "{label}");
+        assert_eq!(details.last_size_precision, last_size_precision, "{label}");
+    }
+}
+
+#[test]
+fn decode_contract_details_rejects_malformed_min_algo_size_and_precisions() {
+    let malformed = || Some("abc".to_string());
+    let cases = [
+        proto::ContractDetails {
+            min_algo_size: malformed(),
+            ..Default::default()
+        },
+        proto::ContractDetails {
+            last_price_precision: malformed(),
+            ..Default::default()
+        },
+        proto::ContractDetails {
+            last_size_precision: malformed(),
+            ..Default::default()
+        },
+    ];
+    for details in cases {
+        assert_decimal_parse_error(decode_contract_and_details(&stk_contract(), &details), "abc");
+    }
 }
 
 // === ContractDetails size rules are optional (issue #716) ===

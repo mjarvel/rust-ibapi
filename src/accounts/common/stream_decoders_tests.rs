@@ -3,7 +3,7 @@ use crate::common::test_utils::helpers::*;
 use crate::messages::OutgoingMessages;
 use crate::testdata::builders::accounts::{
     account_download_end, account_summary, account_summary_end, account_update_multi, account_update_multi_end, account_update_time, account_value,
-    portfolio_value,
+    cancel_account_summary, portfolio_value,
 };
 use crate::testdata::builders::ResponseProtoEncoder;
 // Test data
@@ -48,8 +48,10 @@ mod account_summary_tests {
 
     #[test]
     fn cancel_message_works() {
-        let bytes = AccountSummaryResult::cancel_message(TEST_SERVER_VERSION, Some(TEST_REQUEST_ID), None).unwrap();
-        assert_proto_msg_id(&bytes, OutgoingMessages::CancelAccountSummary);
+        let bytes = AccountSummaryResult::cancel_message(TEST_SERVER_VERSION, Some(TEST_REQUEST_ID), None)
+            .unwrap()
+            .expect("type has a cancel");
+        assert_eq!(bytes, cancel_account_summary().request_id(TEST_REQUEST_ID).encode_request());
     }
 
     #[test]
@@ -93,7 +95,9 @@ mod pnl_tests {
 
     #[test]
     fn cancel_message_works() {
-        let bytes = PnL::cancel_message(TEST_SERVER_VERSION, Some(TEST_REQUEST_ID), None).unwrap();
+        let bytes = PnL::cancel_message(TEST_SERVER_VERSION, Some(TEST_REQUEST_ID), None)
+            .unwrap()
+            .expect("type has a cancel");
         assert_proto_msg_id(&bytes, OutgoingMessages::CancelPnL);
     }
 
@@ -138,7 +142,9 @@ mod pnl_single_tests {
 
     #[test]
     fn cancel_message_works() {
-        let bytes = PnLSingle::cancel_message(TEST_SERVER_VERSION, Some(TEST_REQUEST_ID), None).unwrap();
+        let bytes = PnLSingle::cancel_message(TEST_SERVER_VERSION, Some(TEST_REQUEST_ID), None)
+            .unwrap()
+            .expect("type has a cancel");
         assert_proto_msg_id(&bytes, OutgoingMessages::CancelPnLSingle);
     }
 
@@ -186,12 +192,14 @@ mod position_update_tests {
 
         let result = PositionUpdate::decode(&test_context(), &message).unwrap();
 
-        assert!(matches!(result, PositionUpdate::PositionEnd));
+        assert!(matches!(result, PositionUpdate::End));
     }
 
     #[test]
     fn cancel_message_works() {
-        let bytes = PositionUpdate::cancel_message(TEST_SERVER_VERSION, None, None).unwrap();
+        let bytes = PositionUpdate::cancel_message(TEST_SERVER_VERSION, None, None)
+            .unwrap()
+            .expect("type has a cancel");
         assert_proto_msg_id(&bytes, OutgoingMessages::CancelPositions);
     }
 
@@ -242,12 +250,14 @@ mod position_update_multi_tests {
 
         let result = PositionUpdateMulti::decode(&test_context(), &message).unwrap();
 
-        assert!(matches!(result, PositionUpdateMulti::PositionEnd));
+        assert!(matches!(result, PositionUpdateMulti::End));
     }
 
     #[test]
     fn cancel_message_works() {
-        let bytes = PositionUpdateMulti::cancel_message(TEST_SERVER_VERSION, Some(TEST_REQUEST_ID), None).unwrap();
+        let bytes = PositionUpdateMulti::cancel_message(TEST_SERVER_VERSION, Some(TEST_REQUEST_ID), None)
+            .unwrap()
+            .expect("type has a cancel");
         assert_proto_msg_id(&bytes, OutgoingMessages::CancelPositionsMulti);
     }
 
@@ -269,6 +279,17 @@ mod position_update_multi_tests {
 
 mod account_update_tests {
     use super::*;
+
+    // From #1600.
+    #[test]
+    fn cancel_message_names_the_context_account() {
+        let account = crate::accounts::AccountId("DU123".to_string());
+        let context = test_context().with_account(account.clone());
+        let bytes = AccountUpdate::cancel_message(TEST_SERVER_VERSION, None, Some(&context))
+            .unwrap()
+            .expect("type has a cancel");
+        assert_eq!(bytes, encoders::encode_cancel_account_updates(Some(&account)).unwrap());
+    }
 
     #[test]
     fn decode_account_value() {
@@ -341,7 +362,9 @@ mod account_update_tests {
 
     #[test]
     fn cancel_message_works() {
-        let bytes = AccountUpdate::cancel_message(TEST_SERVER_VERSION, None, None).unwrap();
+        let bytes = AccountUpdate::cancel_message(TEST_SERVER_VERSION, None, None)
+            .unwrap()
+            .expect("type has a cancel");
         assert_proto_msg_id(&bytes, OutgoingMessages::RequestAccountData);
     }
 
@@ -399,7 +422,9 @@ mod account_update_multi_tests {
 
     #[test]
     fn cancel_message_works() {
-        let bytes = AccountUpdateMulti::cancel_message(TEST_SERVER_VERSION, Some(TEST_REQUEST_ID), None).unwrap();
+        let bytes = AccountUpdateMulti::cancel_message(TEST_SERVER_VERSION, Some(TEST_REQUEST_ID), None)
+            .unwrap()
+            .expect("type has a cancel");
         assert_proto_msg_id(&bytes, OutgoingMessages::CancelAccountUpdatesMulti);
     }
 
@@ -450,8 +475,12 @@ mod edge_cases {
         let context = DecoderContext::new(TEST_SERVER_VERSION).with_request_type(OutgoingMessages::RequestMarketData);
 
         // Test that context is ignored (should produce same result with or without)
-        let result1 = AccountSummaryResult::cancel_message(TEST_SERVER_VERSION, Some(TEST_REQUEST_ID), None).unwrap();
-        let result2 = AccountSummaryResult::cancel_message(TEST_SERVER_VERSION, Some(TEST_REQUEST_ID), Some(&context)).unwrap();
+        let result1 = AccountSummaryResult::cancel_message(TEST_SERVER_VERSION, Some(TEST_REQUEST_ID), None)
+            .unwrap()
+            .expect("type has a cancel");
+        let result2 = AccountSummaryResult::cancel_message(TEST_SERVER_VERSION, Some(TEST_REQUEST_ID), Some(&context))
+            .unwrap()
+            .expect("type has a cancel");
 
         // Both should produce identical messages
         assert_eq!(result1, result2);
@@ -514,7 +543,7 @@ mod integration_tests {
         assert_eq!(results.len(), 3);
         assert!(matches!(&results[0], PositionUpdate::Position(_)));
         assert!(matches!(&results[1], PositionUpdate::Position(_)));
-        assert!(matches!(&results[2], PositionUpdate::PositionEnd));
+        assert!(matches!(&results[2], PositionUpdate::End));
     }
 }
 
@@ -528,9 +557,9 @@ fn is_batch_end_marks_only_end_markers() {
             AccountSummaryResult::Summary(AccountSummary::default()).is_batch_end(),
             false,
         ),
-        ("positions End", PositionUpdate::PositionEnd.is_batch_end(), true),
+        ("positions End", PositionUpdate::End.is_batch_end(), true),
         ("position", PositionUpdate::Position(Position::default()).is_batch_end(), false),
-        ("positions multi End", PositionUpdateMulti::PositionEnd.is_batch_end(), true),
+        ("positions multi End", PositionUpdateMulti::End.is_batch_end(), true),
         (
             "position multi",
             PositionUpdateMulti::Position(PositionMulti::default()).is_batch_end(),

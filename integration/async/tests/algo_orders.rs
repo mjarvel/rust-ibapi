@@ -4,7 +4,7 @@ use ibapi::orders::builder::{
     accu_distr, accumulate_distribute, adaptive, arrival_price, balance_impact_risk, close_price, dark_ice, minimise_impact, pct_vol, pct_vol_price,
     pct_vol_size, pct_vol_time, twap, vwap, AdaptivePriority, AlgoParams, RiskAversion, TwapStrategyType,
 };
-use ibapi::orders::{Order, PlaceOrder};
+use ibapi::orders::{Order, OrderType, PlaceOrder};
 use ibapi::subscriptions::SubscriptionItem;
 use ibapi::{Client, Error};
 use ibapi_test::{yyyymmdd_today, ClientId};
@@ -20,13 +20,7 @@ async fn connect() -> (Client, ClientId) {
 /// Build an algo-bearing order via the public OrderBuilder path. Far-from-market
 /// limit so it never fills.
 fn algo_order(client: &Client, contract: &Contract, algo: AlgoParams) -> Order {
-    client
-        .order(contract)
-        .buy(1)
-        .limit(1.0)
-        .algo(algo)
-        .build_order()
-        .expect("order builder failed")
+    client.order(contract).buy(1).limit(1.0).algo(algo).build().expect("order builder failed")
 }
 
 /// Submits the order, waits for TWS to acknowledge (OrderStatus / OpenOrder /
@@ -43,6 +37,7 @@ async fn submit_and_cleanup(client: &Client, contract: &Contract, order: &Order)
                 acknowledged = true;
                 break;
             }
+            Ok(SubscriptionItem::Gap(gap)) => panic!("unexpected gap: {gap}"),
             Ok(SubscriptionItem::Notice(notice)) => {
                 if notice.message.contains("rejected") {
                     panic!("TWS rejected algo order: {}", notice.message);
@@ -61,7 +56,7 @@ async fn submit_and_cleanup(client: &Client, contract: &Contract, order: &Order)
     }
     assert!(acknowledged, "no acknowledgement from TWS within timeout");
 
-    let _ = client.cancel_order(order_id, "").await;
+    let _ = client.cancel_order(order_id).await;
 }
 
 // === Existing core 4 ===
@@ -279,7 +274,7 @@ async fn submits_accu_distr() {
     let today = yyyymmdd_today();
     let algo = accu_distr()
         .time_between_orders(60)
-        .route_order_type("LMT")
+        .route_order_type(OrderType::Limit)
         .component_size(100)
         .active_time_start(format!("{today}-04:00:00"))
         .active_time_end(format!("{today}-20:00:00"))
