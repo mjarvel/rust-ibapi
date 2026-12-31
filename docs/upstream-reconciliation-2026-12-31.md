@@ -20,7 +20,7 @@
   the write through `on_sent`. What one request cannot serve (a split range,
   `max_requests`, `request_timeout`) is refused before anything is sent.
 - `snapshot_once` reads both end markers: the old one inside the data message and the
-  separate `HistoricalDataEnd` of TWS 10.54. It still ends with an error on 10299
+  separate `HistoricalDataEnd`, whose dates TWS 10.54 writes in a new format. It still ends with an error on 10299
   (another series substituted), and there it still cancels, because TWS goes on. After any
   other error it no longer does: TWS has ended the request and answers a cancel with 366.
 - `cancel_order_untracked` takes `&OrderCancel` instead of the cancel time as text,
@@ -57,3 +57,10 @@ Two traps for the next comparison:
   file name, and cargo then runs the other one's program without a warning.
 - Check `docs/` out with LF (`git -c core.autocrlf=false checkout -- docs`). With CRLF
   four `docs_mirror_*` tests fail, also on untouched upstream.
+
+## Known limit of `cancel_order_untracked`
+
+If TWS refuses such a cancel (10147, 10148, 161), an open `place_order` stream of the
+same order ends, although the order is still working. Use `submit_order` with
+`order_update_stream`, as our broker library does (found in the review, rust_mail
+message 1151).

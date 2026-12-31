@@ -14,7 +14,9 @@ precedents: []
 
 Read `G:\repos\info\README.md` before work and follow its branch/worktree rules.
 Develop on main or a separate temporary worktree; advance main-upstream only by
-fast-forward from upstream. Keep numbered checkpoints immutable immediately.
+fast-forward from upstream. Merge upstream only up to its latest version tag
+(`vX.Y.Z`), never newer untagged commits: the tag marks what upstream considers
+ready. The steps are in `docs/howto.fork_migration.md` of `rust_broker_tws`. Keep numbered checkpoints immutable immediately.
 Verify origin as the publication destination. Change consumer pins only as part
 of an authorized adoption task, after validation and a fresh checkpoint.
 
