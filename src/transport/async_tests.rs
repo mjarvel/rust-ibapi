@@ -4570,41 +4570,55 @@ async fn notice_broadcaster_recovers_from_a_poisoned_lock() {
     assert!(matches!(receiver.recv().await, Err(broadcast::error::RecvError::Closed)));
 }
 
+/// An untracked cancel registers no receiver for its order, so it takes nothing from an
+/// `executions` download that lists the order. A download that lands between a live fill and
+/// its commission report ends without the report, which then reaches the update stream (#1407).
 #[tokio::test]
 async fn sender_only_cancel_does_not_divert_execution_download_or_end() {
     use crate::orders::{ExecutionFilter, Executions, OrderUpdate};
     use crate::testdata::builders::orders::{commission_and_fees_report, execution_data};
+
+    // A misrouted frame would otherwise leave a read waiting forever.
+    async fn within<T>(read: impl std::future::Future<Output = T>) -> T {
+        tokio::time::timeout(Duration::from_secs(5), read)
+            .await
+            .expect("frame reached nobody we read")
+    }
+
     let (stream, bus) = make_bus();
     let client = crate::Client::stubbed(bus.clone(), server_versions::PROTOBUF_REST_MESSAGES_3);
     let mut observer = client.order_update_stream().await.unwrap();
     client.cancel_order_untracked(42, &crate::orders::OrderCancel::default()).await.unwrap();
     assert!(bus.orders.is_empty());
     let mut download = client.executions(ExecutionFilter::default()).await.unwrap();
-    stream.push_inbound(binary_proto(
-        crate::IncomingMessages::ExecutionData as i32,
-        &execution_data()
-            .request_id(RequestId::nth(0).raw())
-            .client_id(CLIENT_ID)
-            .order_id(42)
-            .execution_id("late-fee")
-            .shares(1.0)
-            .price(100.0)
-            .to_proto(),
-    ));
+    // The live fill carries -1, the download's copy of it the request's id.
+    for request_id in [-1, RequestId::nth(0).raw()] {
+        stream.push_inbound(binary_proto(
+            crate::IncomingMessages::ExecutionData as i32,
+            &execution_data()
+                .request_id(request_id)
+                .client_id(CLIENT_ID)
+                .order_id(42)
+                .execution_id("late-fee")
+                .shares(1.0)
+                .price(100.0)
+                .to_proto(),
+        ));
+    }
     stream.push_inbound(binary_proto(
         crate::IncomingMessages::ExecutionDataEnd as i32,
         &crate::proto::ExecutionDetailsEnd {
             req_id: Some(RequestId::nth(0).raw()),
         },
     ));
-    for _ in 0..2 {
+    for _ in 0..3 {
         bus.read_and_route_message().await.unwrap();
     }
     assert!(matches!(
-        download.next().await,
+        within(download.next()).await,
         Some(Ok(SubscriptionItem::Data(Executions::ExecutionData(_))))
     ));
-    assert!(download.next().await.is_none());
+    assert!(within(download.next()).await.is_none());
     assert_eq!(
         download.cancel_and_drain(std::time::Duration::ZERO).await.unwrap(),
         crate::subscriptions::Drained::Ended
@@ -4614,12 +4628,13 @@ async fn sender_only_cancel_does_not_divert_execution_download_or_end() {
         &commission_and_fees_report().execution_id("late-fee").commission_and_fees(0.0).to_proto(),
     ));
     bus.read_and_route_message().await.unwrap();
+    // One execution, not two: the download's copy stays with the download.
     assert!(matches!(
-        observer.next().await,
+        within(observer.next()).await,
         Some(Ok(SubscriptionItem::Data(OrderUpdate::ExecutionData(_))))
     ));
     assert!(matches!(
-        observer.next().await,
+        within(observer.next()).await,
         Some(Ok(SubscriptionItem::Data(OrderUpdate::CommissionAndFeesReport(_))))
     ));
     assert!(bus.orders.is_empty());
